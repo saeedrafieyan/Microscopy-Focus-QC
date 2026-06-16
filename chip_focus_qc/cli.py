@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 
 from chip_focus_qc.config import FocusQCConfig
+from chip_focus_qc.fusion_pipeline import run_fusion_pipeline
 from chip_focus_qc.pipeline import run_pipeline
 
 
@@ -14,17 +15,30 @@ def _parse_int_list(value: str | None) -> list[int] | None:
     return [int(item.strip()) for item in value.split(",")]
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -m chip_focus_qc",
-        description="Center-weighted focus QC for Nikon ND2 cell-culture chip z-stacks.",
-    )
+def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, default=Path("configs/focus_qc.yaml"))
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--patch-size", type=int)
+    parser.add_argument("--mode", choices=("auto", "fast", "balanced", "quality", "low_memory", "microscope_online_prototype"))
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--resource-profile", choices=("auto", "fast", "balanced", "quality", "low_memory", "low-memory"))
+    parser.add_argument("--target-cpu-fraction", type=float)
+    parser.add_argument("--target-memory-fraction", type=float)
+    parser.add_argument("--max-workers")
+    parser.add_argument("--chunk-size")
+    parser.add_argument("--gpu-memory-fraction", type=float)
+    parser.add_argument("--require-gpu", action="store_true", default=None)
+    parser.add_argument("--channels", type=_parse_int_list)
+    parser.add_argument("--time-indices", type=_parse_int_list)
+    parser.add_argument("--positions", type=_parse_int_list)
+    parser.add_argument("--include-blur-effect", action="store_true", default=None)
+    parser.add_argument("--log-level", default="INFO")
+
+
+def _add_qc_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--center-weight", type=float)
     parser.add_argument("--center-sigma", type=float)
-    parser.add_argument("--patch-size", type=int)
     parser.add_argument("--defocus-threshold-mode", choices=("quantile", "absolute"))
     parser.add_argument("--defocus-threshold-value", type=float)
     parser.add_argument("--laplacian-weight", type=float)
@@ -36,12 +50,91 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-center-focus-score", type=float)
     parser.add_argument("--max-defocused-area-fraction", type=float)
     parser.add_argument("--min-z-consistency-score", type=float)
-    parser.add_argument("--channels", type=_parse_int_list)
-    parser.add_argument("--time-indices", type=_parse_int_list)
-    parser.add_argument("--positions", type=_parse_int_list)
-    parser.add_argument("--include-blur-effect", action="store_true", default=None)
-    parser.add_argument("--log-level", default="INFO")
+
+
+def _add_fusion_args(parser: argparse.ArgumentParser) -> None:
+    _add_qc_args(parser)
+    parser.add_argument("--patch-stride", type=int)
+    parser.add_argument("--algorithm", choices=("auto", "patch", "pyramid", "wavelet", "max_focus", "best_z", "deep_edof"))
+    parser.add_argument("--fusion-window-type", choices=("hann", "gaussian", "cosine", "uniform"))
+    parser.add_argument("--z-smoothing-enabled", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--z-smoothing-strength", type=float)
+    parser.add_argument("--registration-enabled", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--registration-method", choices=("phase_cross_correlation", "none"))
+    parser.add_argument("--min-fusion-confidence", type=float)
+    parser.add_argument("--max-unresolved-patch-fraction", type=float)
+    parser.add_argument("--output-dtype", choices=("uint8", "uint16", "float32"))
+    parser.add_argument("--save-tiff", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--save-png-preview", action=argparse.BooleanOptionalAction, default=None)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m chip_focus_qc",
+        description="Focus QC and all-in-focus fusion for Nikon ND2 cell-culture chip z-stacks.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    fuse = subparsers.add_parser("fuse", help="Run all-in-focus z-stack fusion.")
+    _add_shared_args(fuse)
+    _add_fusion_args(fuse)
+
+    qc = subparsers.add_parser("qc", help="Run legacy best-z focus QC.")
+    _add_shared_args(qc)
+    _add_qc_args(qc)
+
+    _add_shared_args(parser)
+    _add_fusion_args(parser)
     return parser
+
+
+def _config_from_args(args: argparse.Namespace) -> FocusQCConfig:
+    config = FocusQCConfig.from_yaml(args.config) if args.config.exists() else FocusQCConfig()
+    overrides = {
+        "input": args.input,
+        "output": args.output,
+        "patch_size": args.patch_size,
+        "mode": args.mode,
+        "device": args.device,
+        "resource_profile": args.resource_profile.replace("-", "_") if args.resource_profile else None,
+        "auto_parameters": False if args.patch_size is not None or getattr(args, "patch_stride", None) is not None else None,
+        "target_cpu_fraction": args.target_cpu_fraction,
+        "target_memory_fraction": args.target_memory_fraction,
+        "max_workers": int(args.max_workers) if args.max_workers and args.max_workers != "auto" else args.max_workers,
+        "chunk_size": int(args.chunk_size) if args.chunk_size and args.chunk_size != "auto" else args.chunk_size,
+        "gpu_memory_fraction": args.gpu_memory_fraction,
+        "require_gpu": args.require_gpu,
+        "patch_stride": getattr(args, "patch_stride", None),
+        "algorithm": getattr(args, "algorithm", None),
+        "fusion_window_type": getattr(args, "fusion_window_type", None),
+        "center_weight": getattr(args, "center_weight", None),
+        "center_sigma": getattr(args, "center_sigma", None),
+        "defocus_threshold_mode": getattr(args, "defocus_threshold_mode", None),
+        "defocus_threshold_value": getattr(args, "defocus_threshold_value", None),
+        "laplacian_weight": getattr(args, "laplacian_weight", None),
+        "tenengrad_weight": getattr(args, "tenengrad_weight", None),
+        "high_frequency_weight": getattr(args, "high_frequency_weight", None),
+        "local_contrast_weight": getattr(args, "local_contrast_weight", None),
+        "blur_effect_weight": getattr(args, "blur_effect_weight", None),
+        "z_inconsistency_penalty": getattr(args, "z_consistency_penalty", None),
+        "z_smoothing_enabled": getattr(args, "z_smoothing_enabled", None),
+        "z_smoothing_strength": getattr(args, "z_smoothing_strength", None),
+        "registration_enabled": getattr(args, "registration_enabled", None),
+        "registration_method": getattr(args, "registration_method", None),
+        "min_fusion_confidence": getattr(args, "min_fusion_confidence", None),
+        "max_unresolved_patch_fraction": getattr(args, "max_unresolved_patch_fraction", None),
+        "output_dtype": getattr(args, "output_dtype", None),
+        "save_tiff": getattr(args, "save_tiff", None),
+        "save_png_preview": getattr(args, "save_png_preview", None),
+        "min_center_focus_score": getattr(args, "min_center_focus_score", None),
+        "max_defocused_area_fraction": getattr(args, "max_defocused_area_fraction", None),
+        "min_z_consistency_score": getattr(args, "min_z_consistency_score", None),
+        "channels": args.channels,
+        "time_indices": args.time_indices,
+        "positions": args.positions,
+        "include_blur_effect": args.include_blur_effect,
+    }
+    return config.merged_with_cli(overrides)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -52,30 +145,10 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    config = FocusQCConfig.from_yaml(args.config) if args.config.exists() else FocusQCConfig()
-    config = config.merged_with_cli(
-        {
-            "input": args.input,
-            "output": args.output,
-            "center_weight": args.center_weight,
-            "center_sigma": args.center_sigma,
-            "patch_size": args.patch_size,
-            "defocus_threshold_mode": args.defocus_threshold_mode,
-            "defocus_threshold_value": args.defocus_threshold_value,
-            "laplacian_weight": args.laplacian_weight,
-            "tenengrad_weight": args.tenengrad_weight,
-            "high_frequency_weight": args.high_frequency_weight,
-            "local_contrast_weight": args.local_contrast_weight,
-            "blur_effect_weight": args.blur_effect_weight,
-            "z_inconsistency_penalty": args.z_consistency_penalty,
-            "min_center_focus_score": args.min_center_focus_score,
-            "max_defocused_area_fraction": args.max_defocused_area_fraction,
-            "min_z_consistency_score": args.min_z_consistency_score,
-            "channels": args.channels,
-            "time_indices": args.time_indices,
-            "positions": args.positions,
-            "include_blur_effect": args.include_blur_effect,
-        }
-    )
-    run_pipeline(config)
+    config = _config_from_args(args)
+    command = args.command or config.workflow or "fuse"
+    if command == "qc":
+        run_pipeline(config)
+    else:
+        run_fusion_pipeline(config)
     return 0

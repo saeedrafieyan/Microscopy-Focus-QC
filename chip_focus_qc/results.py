@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 from chip_focus_qc.schema import CSV_COLUMNS
+from chip_focus_qc.fusion_pipeline import FUSION_COLUMNS
 
 
 def load_focus_scores(csv_path: Path) -> pd.DataFrame:
@@ -17,6 +18,33 @@ def load_focus_scores(csv_path: Path) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Malformed focus score CSV. Missing columns: {missing}")
     return table
+
+
+def load_fusion_scores(output_dir: Path) -> pd.DataFrame:
+    """Load fusion score table from the standard output layout."""
+
+    csv_path = Path(output_dir) / "focus_scores" / "fusion_scores.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Fusion score CSV not found: {csv_path}")
+    table = pd.read_csv(csv_path)
+    missing = [column for column in FUSION_COLUMNS if column not in table.columns]
+    if missing:
+        raise ValueError(f"Malformed fusion score CSV. Missing columns: {missing}")
+    return table
+
+
+def fused_preview_path_for_row(row: pd.Series) -> Path:
+    fused_path = Path(str(row["fused_image_path"]))
+    output_root = fused_path.parent.parent
+    return output_root / "previews" / f"{fused_path.stem}.png"
+
+
+def z_map_png_path_for_row(row: pd.Series) -> Path:
+    return Path(str(row["z_map_path"])).with_suffix(".png")
+
+
+def confidence_png_path_for_row(row: pd.Series) -> Path:
+    return Path(str(row["confidence_map_path"])).with_suffix(".png")
 
 
 def preview_path_for_row(output_dir: Path, row: pd.Series) -> Path:

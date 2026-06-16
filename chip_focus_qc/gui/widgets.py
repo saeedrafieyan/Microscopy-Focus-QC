@@ -64,9 +64,35 @@ class ParameterPanel(QGroupBox):
 
     def __init__(self, config: FocusQCConfig) -> None:
         super().__init__("QC parameters")
+        self.mode = QComboBox()
+        self.mode.addItems(["auto", "fast", "balanced", "quality", "low_memory", "microscope_online_prototype"])
+        self.mode.setCurrentText(config.mode)
+        self.device = QComboBox()
+        self.device.addItems(["auto", "cpu", "cuda"])
+        self.device.setCurrentText(config.device)
+        self.algorithm = QComboBox()
+        self.algorithm.addItems(["auto", "patch", "pyramid", "wavelet", "max_focus", "best_z", "deep_edof"])
+        self.algorithm.setCurrentText(config.algorithm)
         self.patch_size = QSpinBox()
         self.patch_size.setRange(16, 1024)
         self.patch_size.setValue(config.patch_size)
+        self.patch_stride = QSpinBox()
+        self.patch_stride.setRange(1, 1024)
+        self.patch_stride.setValue(config.patch_stride)
+
+        self.fusion_window_type = QComboBox()
+        self.fusion_window_type.addItems(["hann", "gaussian", "cosine", "uniform"])
+        self.fusion_window_type.setCurrentText(config.fusion_window_type)
+
+        self.z_smoothing_enabled = QCheckBox("Enable z-map smoothing")
+        self.z_smoothing_enabled.setChecked(config.z_smoothing_enabled)
+        self.z_smoothing_strength = self._threshold_box(config.z_smoothing_strength)
+
+        self.registration_enabled = QCheckBox("Enable registration")
+        self.registration_enabled.setChecked(config.registration_enabled)
+        self.registration_method = QComboBox()
+        self.registration_method.addItems(["none", "phase_cross_correlation"])
+        self.registration_method.setCurrentText(config.registration_method)
 
         self.center_weight = QDoubleSpinBox()
         self.center_weight.setRange(0.0, 1.0)
@@ -93,13 +119,29 @@ class ParameterPanel(QGroupBox):
         self.local_contrast_weight = self._weight_box(config.local_contrast_weight)
         self.blur_effect_weight = self._weight_box(config.blur_effect_weight)
         self.z_consistency_penalty = self._weight_box(config.z_inconsistency_penalty)
+        self.min_fusion_confidence = self._threshold_box(config.min_fusion_confidence)
+        self.max_unresolved_patch_fraction = self._threshold_box(
+            config.max_unresolved_patch_fraction
+        )
+        self.output_dtype = QComboBox()
+        self.output_dtype.addItems(["uint16", "uint8", "float32"])
+        self.output_dtype.setCurrentText(config.output_dtype)
+        self.save_tiff = QCheckBox("Save TIFF")
+        self.save_tiff.setChecked(config.save_tiff)
+        self.save_png_preview = QCheckBox("Save PNG preview")
+        self.save_png_preview.setChecked(config.save_png_preview)
 
         self.min_center_focus_score = self._threshold_box(config.min_center_focus_score)
         self.max_defocused_area_fraction = self._threshold_box(config.max_defocused_area_fraction)
         self.min_z_consistency_score = self._threshold_box(config.min_z_consistency_score)
 
         layout = QFormLayout()
+        layout.addRow("Mode preset", self.mode)
+        layout.addRow("Device", self.device)
+        layout.addRow("Algorithm", self.algorithm)
         layout.addRow("Patch size", self.patch_size)
+        layout.addRow("Patch stride", self.patch_stride)
+        layout.addRow("Fusion window", self.fusion_window_type)
         layout.addRow("Center weight", self.center_weight)
         layout.addRow("Center sigma", self.center_sigma)
         layout.addRow("Defocus threshold mode", self.defocus_threshold_mode)
@@ -109,6 +151,15 @@ class ParameterPanel(QGroupBox):
         layout.addRow("High-frequency weight", self.high_frequency_weight)
         layout.addRow("Local contrast weight", self.local_contrast_weight)
         layout.addRow("Blur-effect weight", self.blur_effect_weight)
+        layout.addRow(self.z_smoothing_enabled)
+        layout.addRow("Z smoothing strength", self.z_smoothing_strength)
+        layout.addRow(self.registration_enabled)
+        layout.addRow("Registration method", self.registration_method)
+        layout.addRow("Min fusion confidence", self.min_fusion_confidence)
+        layout.addRow("Max unresolved fraction", self.max_unresolved_patch_fraction)
+        layout.addRow("Output dtype", self.output_dtype)
+        layout.addRow(self.save_tiff)
+        layout.addRow(self.save_png_preview)
         layout.addRow("Z consistency penalty", self.z_consistency_penalty)
         layout.addRow("Min center focus", self.min_center_focus_score)
         layout.addRow("Max defocused fraction", self.max_defocused_area_fraction)
@@ -134,6 +185,11 @@ class ParameterPanel(QGroupBox):
     def to_config_overrides(self) -> dict[str, object]:
         return {
             "patch_size": self.patch_size.value(),
+            "mode": self.mode.currentText(),
+            "device": self.device.currentText(),
+            "algorithm": self.algorithm.currentText(),
+            "patch_stride": self.patch_stride.value(),
+            "fusion_window_type": self.fusion_window_type.currentText(),
             "center_weight": self.center_weight.value(),
             "center_sigma": self.center_sigma.value(),
             "defocus_threshold_mode": self.defocus_threshold_mode.currentText(),
@@ -143,6 +199,15 @@ class ParameterPanel(QGroupBox):
             "high_frequency_weight": self.high_frequency_weight.value(),
             "local_contrast_weight": self.local_contrast_weight.value(),
             "blur_effect_weight": self.blur_effect_weight.value(),
+            "z_smoothing_enabled": self.z_smoothing_enabled.isChecked(),
+            "z_smoothing_strength": self.z_smoothing_strength.value(),
+            "registration_enabled": self.registration_enabled.isChecked(),
+            "registration_method": self.registration_method.currentText(),
+            "min_fusion_confidence": self.min_fusion_confidence.value(),
+            "max_unresolved_patch_fraction": self.max_unresolved_patch_fraction.value(),
+            "output_dtype": self.output_dtype.currentText(),
+            "save_tiff": self.save_tiff.isChecked(),
+            "save_png_preview": self.save_png_preview.isChecked(),
             "z_inconsistency_penalty": self.z_consistency_penalty.value(),
             "min_center_focus_score": self.min_center_focus_score.value(),
             "max_defocused_area_fraction": self.max_defocused_area_fraction.value(),

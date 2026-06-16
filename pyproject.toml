@@ -17,6 +17,8 @@ dependencies = [
   "matplotlib>=3.6",
   "Pillow>=9",
   "pyarrow>=10",
+  "psutil>=5.9",
+  "tifffile>=2023.2",
   "PySide6>=6.5",
 ]
 

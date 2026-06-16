@@ -27,125 +27,117 @@ from chip_focus_qc.gui.qt_compat import (
 
 from chip_focus_qc.config import FocusQCConfig
 from chip_focus_qc.gui.controllers import QCController
+from chip_focus_qc.gui.models import infer_review_paths
 from chip_focus_qc.gui.widgets import ImageView, LabelPanel, OverlayTogglePanel, ParameterPanel
 from chip_focus_qc.labels import HumanLabel, LabelStore
-from chip_focus_qc.results import (
-    center_weight_path_for_row,
-    defocused_mask_path_for_row,
-    focus_curve_path_for_row,
-    heatmap_path_for_row,
-    metadata_path_for_row,
-    preview_path_for_row,
-)
+from chip_focus_qc.results import confidence_png_path_for_row, fused_preview_path_for_row, z_map_png_path_for_row
 
 
 class MainWindow(QMainWindow):
-    """Main PyQt window for interactive focus QC review and parameter tuning."""
+    """Main window for focus-fusion review, tuning, and human labels."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Chip Focus QC")
+        self.setWindowTitle("Chip Focus Fusion QC")
         self.resize(1500, 900)
         self.config = FocusQCConfig()
         self.controller = QCController()
         self.table = pd.DataFrame()
-        self.output_dir = self.config.output
-
         self._build_ui()
         self._connect_signals()
 
     def _build_ui(self) -> None:
         self.input_dir_edit = QLineEdit(str(self.config.input))
         self.output_dir_edit = QLineEdit(str(self.config.output))
-        self.csv_edit = QLineEdit(str(self.config.output / "focus_scores.csv"))
-        self.metadata_dir_edit = QLineEdit(str(self.config.output / "metadata"))
-        self.previews_dir_edit = QLineEdit(str(self.config.output / "previews"))
-        self.heatmaps_dir_edit = QLineEdit(str(self.config.output / "heatmaps"))
-
-        self.load_button = QPushButton("Review existing results")
-        self.rerun_button = QPushButton("Re-run QC")
+        self.load_button = QPushButton("Review existing fusion results")
+        self.rerun_button = QPushButton("Run fusion")
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
         self.status_label = QLabel("Ready")
 
-        path_panel = QWidget()
-        path_layout = QVBoxLayout()
-        for label, edit, directory in (
-            ("Input ND2 folder", self.input_dir_edit, True),
-            ("Output folder", self.output_dir_edit, True),
-            ("focus_scores.csv", self.csv_edit, False),
-            ("Metadata folder", self.metadata_dir_edit, True),
-            ("Previews folder", self.previews_dir_edit, True),
-            ("Heatmaps folder", self.heatmaps_dir_edit, True),
+        input_tab = QWidget()
+        input_layout = QVBoxLayout()
+        for label, edit in (
+            ("Input ND2 folder", self.input_dir_edit),
+            ("Output folder", self.output_dir_edit),
         ):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(edit)
             browse = QPushButton("Browse")
-            browse.clicked.connect(lambda _=False, e=edit, d=directory: self._browse(e, d))
+            browse.clicked.connect(lambda _=False, e=edit: self._browse_folder(e))
             row.addWidget(browse)
-            path_layout.addLayout(row)
-        path_layout.addWidget(self.load_button)
-        path_layout.addWidget(self.rerun_button)
-        path_layout.addWidget(self.progress)
-        path_layout.addWidget(self.status_label)
-        path_panel.setLayout(path_layout)
+            input_layout.addLayout(row)
+        input_layout.addWidget(self.load_button)
+        input_layout.addWidget(self.rerun_button)
+        input_layout.addWidget(self.progress)
+        input_layout.addWidget(self.status_label)
+        input_tab.setLayout(input_layout)
 
         self.series_table = QTableWidget(0, 5)
         self.series_table.setHorizontalHeaderLabels(
-            ["File", "Center score", "Best z", "Recommended", "Warnings"]
+            ["File", "Algorithm", "QC", "Mean confidence", "Warnings"]
         )
         self.series_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
 
-        self.preview_view = ImageView()
-        self.heatmap_view = ImageView()
-        self.mask_view = ImageView()
-        self.center_weight_view = ImageView()
+        self.fused_view = ImageView()
+        self.best_single_view = ImageView()
+        self.z_map_view = ImageView()
+        self.confidence_view = ImageView()
+        self.report_text = QTextEdit()
+        self.report_text.setReadOnly(True)
         self.metadata_text = QTextEdit()
         self.metadata_text.setReadOnly(True)
-        self.focus_curve_text = QTextEdit()
-        self.focus_curve_text.setReadOnly(True)
-
         self.parameter_panel = ParameterPanel(self.config)
         self.label_panel = LabelPanel()
         self.overlay_panel = OverlayTogglePanel()
 
+        fused_tab = QSplitter(Qt.Orientation.Horizontal)
+        fused_tab.addWidget(self.best_single_view)
+        fused_tab.addWidget(self.fused_view)
+        fused_tab.setSizes([600, 600])
+
+        z_conf_tab = QSplitter(Qt.Orientation.Horizontal)
+        z_conf_tab.addWidget(self.z_map_view)
+        z_conf_tab.addWidget(self.confidence_view)
+        z_conf_tab.setSizes([600, 600])
+
+        parameters_tab = QWidget()
+        parameters_layout = QVBoxLayout()
+        parameters_layout.addWidget(self.parameter_panel)
+        parameters_layout.addWidget(self.overlay_panel)
+        parameters_tab.setLayout(parameters_layout)
+
+        reports_tab = QWidget()
+        reports_layout = QVBoxLayout()
+        reports_layout.addWidget(self.report_text)
+        reports_layout.addWidget(self.metadata_text)
+        reports_tab.setLayout(reports_layout)
+
+        tabs = QTabWidget()
+        tabs.addTab(input_tab, "Input/Run")
+        tabs.addTab(fused_tab, "Fused Image Review")
+        tabs.addTab(z_conf_tab, "Z-map / Confidence")
+        tabs.addTab(parameters_tab, "Parameters")
+        tabs.addTab(self.label_panel, "Human Labels")
+        tabs.addTab(reports_tab, "Reports")
+
         left = QWidget()
         left_layout = QVBoxLayout()
-        left_layout.addWidget(path_panel)
-        left_layout.addWidget(QLabel("Files / series"))
+        left_layout.addWidget(QLabel("Fused images"))
         left_layout.addWidget(self.series_table)
         left.setLayout(left_layout)
 
-        center_tabs = QTabWidget()
-        center_tabs.addTab(self.preview_view, "Preview / raw plane")
-        center_tabs.addTab(self.focus_curve_text, "Per-z focus curve")
-
-        right_tabs = QTabWidget()
-        right_tabs.addTab(self.heatmap_view, "Focus heatmap")
-        right_tabs.addTab(self.mask_view, "Defocused mask")
-        right_tabs.addTab(self.center_weight_view, "Center-weight map")
-        right_tabs.addTab(self.metadata_text, "Metadata")
-
-        right = QWidget()
-        right_layout = QVBoxLayout()
-        right_layout.addWidget(right_tabs)
-        right_layout.addWidget(self.overlay_panel)
-        right_layout.addWidget(self.parameter_panel)
-        right_layout.addWidget(self.label_panel)
-        right.setLayout(right_layout)
-
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(left)
-        splitter.addWidget(center_tabs)
-        splitter.addWidget(right)
-        splitter.setSizes([420, 620, 460])
+        splitter.addWidget(tabs)
+        splitter.setSizes([420, 1000])
         self.setCentralWidget(splitter)
 
     def _connect_signals(self) -> None:
         self.load_button.clicked.connect(self._load_results)
-        self.rerun_button.clicked.connect(self._rerun_qc)
+        self.rerun_button.clicked.connect(self._run_fusion)
         self.series_table.itemSelectionChanged.connect(self._show_selected_series)
         self.label_panel.save_button.clicked.connect(self._save_label)
         self.label_panel.export_button.clicked.connect(self._export_labels)
@@ -154,24 +146,22 @@ class MainWindow(QMainWindow):
         self.controller.run_failed.connect(self._show_error)
         self.controller.status.connect(self.status_label.setText)
 
-    def _browse(self, edit: QLineEdit, directory: bool) -> None:
-        if directory:
-            value = QFileDialog.getExistingDirectory(self, "Select folder", edit.text())
-        else:
-            value, _ = QFileDialog.getOpenFileName(self, "Select file", edit.text(), "CSV (*.csv)")
+    def _browse_folder(self, edit: QLineEdit) -> None:
+        value = QFileDialog.getExistingDirectory(self, "Select folder", edit.text())
         if value:
             edit.setText(value)
 
-    def _load_results(self) -> None:
-        self.output_dir = Path(self.output_dir_edit.text())
-        self.controller.load_existing_results(Path(self.csv_edit.text()))
+    def _review_paths(self):
+        return infer_review_paths(Path(self.input_dir_edit.text()), Path(self.output_dir_edit.text()))
 
-    def _rerun_qc(self) -> None:
+    def _load_results(self) -> None:
+        self.controller.load_existing_results(self._review_paths().output_dir)
+
+    def _run_fusion(self) -> None:
         overrides = self.parameter_panel.to_config_overrides()
         overrides["input"] = Path(self.input_dir_edit.text())
         overrides["output"] = Path(self.output_dir_edit.text())
         self.config = self.config.merged_with_cli(overrides)
-        self.output_dir = self.config.output
         self.progress.setVisible(True)
         self.controller.rerun_qc(self.config)
 
@@ -185,74 +175,61 @@ class MainWindow(QMainWindow):
         for idx, row in table.iterrows():
             values = [
                 row["file_name"],
-                f"{float(row['center_focus_score']):.3f}",
-                str(row["best_z_center"]),
-                str(bool(row["recommended_for_downstream_analysis"])),
+                str(row["selected_algorithm"]),
+                str(row["auto_qc_status"]),
+                f"{float(row['mean_fusion_confidence']):.3f}",
                 str(row["warning_flags"] or ""),
             ]
             for col, value in enumerate(values):
                 self.series_table.setItem(idx, col, QTableWidgetItem(value))
-        self.status_label.setText(f"Loaded {len(table)} series")
+        self.status_label.setText(f"Loaded {len(table)} fused series")
+        self._load_report_text()
+
+    def _load_report_text(self) -> None:
+        report = self._review_paths().output_dir / "reports" / "fusion_report.html"
+        if report.exists():
+            self.report_text.setPlainText(report.read_text(encoding="utf-8"))
+        else:
+            self.report_text.setPlainText(f"Missing fusion report:\n{report}")
 
     def _show_selected_series(self) -> None:
         selected = self.series_table.selectedItems()
         if not selected or self.table.empty:
             return
-        row_index = selected[0].row()
-        row = self.table.iloc[row_index]
-        preview_path = preview_path_for_row(Path(self.output_dir_edit.text()), row)
-        heatmap_path = heatmap_path_for_row(Path(self.output_dir_edit.text()), row)
-        metadata_path = metadata_path_for_row(Path(self.output_dir_edit.text()), row)
-        mask_path = defocused_mask_path_for_row(Path(self.output_dir_edit.text()), row)
-        center_weight_path = center_weight_path_for_row(Path(self.output_dir_edit.text()), row)
-        curve_path = focus_curve_path_for_row(Path(self.output_dir_edit.text()), row)
+        row = self.table.iloc[selected[0].row()]
+        fused_preview = fused_preview_path_for_row(row)
+        z_map = z_map_png_path_for_row(row)
+        confidence = confidence_png_path_for_row(row)
+        pos = "none" if pd.isna(row["position_index"]) else str(int(row["position_index"]))
+        reference = self._review_paths().previews_dir / (
+            f"{Path(str(row['file_name'])).stem}_T{int(row['time_index'])}_C{int(row['channel'])}_P{pos}_raw_reference.png"
+        )
 
-        if preview_path.exists():
-            self.preview_view.load_image(preview_path)
-        else:
-            self.preview_view.clear_image(f"Missing preview:\n{preview_path}")
-        if heatmap_path.exists():
-            self.heatmap_view.load_image(heatmap_path)
-        else:
-            self.heatmap_view.clear_image(f"Missing heatmap:\n{heatmap_path}")
-        if mask_path.exists():
-            self.mask_view.load_image(mask_path)
-        else:
-            self.mask_view.clear_image(f"Missing defocused mask:\n{mask_path}")
-        if center_weight_path.exists():
-            self.center_weight_view.load_image(center_weight_path)
-        else:
-            self.center_weight_view.clear_image(f"Missing center-weight map:\n{center_weight_path}")
-        if metadata_path.exists():
+        for view, path, label in (
+            (self.fused_view, fused_preview, "fused image"),
+            (self.best_single_view, reference, "raw/best single z reference"),
+            (self.z_map_view, z_map, "z-map"),
+            (self.confidence_view, confidence, "confidence map"),
+        ):
+            if path.exists():
+                view.load_image(path)
+            else:
+                view.clear_image(f"Missing {label}:\n{path}")
+        self._load_metadata(row)
+
+    def _load_metadata(self, row: pd.Series) -> None:
+        pos = "none" if pd.isna(row["position_index"]) else str(int(row["position_index"]))
+        label = f"{Path(str(row['file_name'])).stem}_T{int(row['time_index'])}_C{int(row['channel'])}_P{pos}"
+        path = self._review_paths().metadata_dir / f"{label}_metadata.json"
+        if path.exists():
             try:
                 self.metadata_text.setPlainText(
-                    json.dumps(json.loads(metadata_path.read_text(encoding="utf-8")), indent=2)
+                    json.dumps(json.loads(path.read_text(encoding="utf-8")), indent=2)
                 )
             except Exception as exc:
                 self.metadata_text.setPlainText(f"Could not read metadata: {exc}")
         else:
-            self.metadata_text.setPlainText(f"Missing metadata:\n{metadata_path}")
-
-        curve_text = [
-            f"best_z_global: {row['best_z_global']}",
-            f"best_z_center: {row['best_z_center']}",
-            f"center_focus_score: {row['center_focus_score']}",
-            f"global_focus_score: {row['global_focus_score']}",
-            f"defocused_area_fraction: {row['defocused_area_fraction']}",
-            f"z_consistency_score: {row['z_consistency_score']}",
-            "",
-        ]
-        if curve_path.exists():
-            curve = json.loads(curve_path.read_text(encoding="utf-8"))
-            curve_text.append("z, global_focus_score, center_focus_score")
-            for z, global_score, center_score in zip(
-                curve["z"], curve["global_focus_score"], curve["center_focus_score"]
-            ):
-                curve_text.append(f"{z}, {global_score:.4f}, {center_score:.4f}")
-        else:
-            curve_text.append(f"Missing focus curve:\n{curve_path}")
-        self.focus_curve_text.setPlainText("\n".join(curve_text))
-        self.label_panel.manual_best_z.setValue(int(row["best_z_center"]))
+            self.metadata_text.setPlainText(f"Missing metadata:\n{path}")
 
     def _current_row(self) -> pd.Series | None:
         selected = self.series_table.selectedItems()
@@ -263,39 +240,34 @@ class MainWindow(QMainWindow):
     def _save_label(self) -> None:
         row = self._current_row()
         if row is None:
-            self._show_error("Select a file/series before saving a label.")
+            self._show_error("Select a fused image before saving a label.")
             return
-        manual_z = None
-        if not self.label_panel.accept_recommended_z.isChecked():
-            manual_z = int(self.label_panel.manual_best_z.value())
-        store = LabelStore(Path(self.output_dir_edit.text()) / "qc_labels.sqlite")
+        store = LabelStore(self._review_paths().labels_dir / "qc_labels.sqlite")
         store.save_human_label(
             HumanLabel(
                 file_name=str(row["file_name"]),
                 file_path=str(row["file_path"]),
                 channel=int(row["channel"]),
                 time_index=int(row["time_index"]),
-                position_index=None
-                if pd.isna(row["position_index"])
-                else int(row["position_index"]),
+                position_index=None if pd.isna(row["position_index"]) else int(row["position_index"]),
                 label=self.label_panel.label.currentText(),
-                accepted_recommended_z=self.label_panel.accept_recommended_z.isChecked(),
-                manual_best_z=manual_z,
+                accepted_recommended_z=True,
+                manual_best_z=None,
                 comments=self.label_panel.comments.toPlainText(),
                 rejected=self.label_panel.rejected.isChecked(),
                 approved_for_downstream_segmentation=self.label_panel.approved_for_segmentation.isChecked(),
             )
         )
-        self.status_label.setText("Saved human label")
+        self.status_label.setText("Saved human fusion label")
 
     def _export_labels(self) -> None:
-        store = LabelStore(Path(self.output_dir_edit.text()) / "qc_labels.sqlite")
-        table = store.export_labels(Path(self.output_dir_edit.text()))
+        store = LabelStore(self._review_paths().labels_dir / "qc_labels.sqlite")
+        table = store.export_labels(self._review_paths().labels_dir)
         self.status_label.setText(f"Exported {len(table)} labels")
 
     def _show_error(self, message: str) -> None:
         self.progress.setVisible(False)
-        QMessageBox.critical(self, "Chip Focus QC", message)
+        QMessageBox.critical(self, "Chip Focus Fusion QC", message)
         self.status_label.setText(message)
 
 

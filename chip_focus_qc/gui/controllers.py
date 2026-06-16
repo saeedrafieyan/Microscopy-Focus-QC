@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import asdict
 from pathlib import Path
 
 from chip_focus_qc.gui.qt_compat import QObject, QThread, Signal
 
 from chip_focus_qc.config import FocusQCConfig
-from chip_focus_qc.labels import LabelStore
-from chip_focus_qc.pipeline import run_pipeline
-from chip_focus_qc.results import load_focus_scores
+from chip_focus_qc.fusion_pipeline import run_fusion_pipeline
+from chip_focus_qc.results import load_fusion_scores
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,16 +25,8 @@ class PipelineWorker(QObject):
     def run(self) -> None:
         started = time.monotonic()
         try:
-            self.status.emit("Running focus QC...")
-            table = run_pipeline(self.config)
-            store = LabelStore(self.config.output / "qc_labels.sqlite")
-            store.upsert_focus_results(table)
-            store.record_parameter_run(
-                asdict(self.config),
-                self.config.input,
-                self.config.output,
-                table,
-            )
+            self.status.emit("Running focus fusion...")
+            table = run_fusion_pipeline(self.config)
             elapsed = time.monotonic() - started
             self.status.emit(f"Finished in {elapsed:.1f} seconds")
             self.finished.emit(table)
@@ -58,7 +48,7 @@ class QCController(QObject):
 
     def load_existing_results(self, csv_path: Path) -> None:
         try:
-            self.table_loaded.emit(load_focus_scores(csv_path))
+            self.table_loaded.emit(load_fusion_scores(csv_path))
             self.status.emit(f"Loaded {csv_path}")
         except Exception as exc:
             self.run_failed.emit(str(exc))

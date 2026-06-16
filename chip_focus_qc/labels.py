@@ -27,6 +27,20 @@ LABEL_COLUMNS = [
 ]
 
 REVIEW_LABELS = [
+    "good_fusion",
+    "acceptable_fusion",
+    "bad_fusion",
+    "block_artifacts",
+    "wrong_patch_selection",
+    "edge_artifact_selected",
+    "debris_selected",
+    "bubble_selected",
+    "unfocused_regions_remain",
+    "over_sharpened",
+    "good_for_cell_segmentation",
+    "bad_for_cell_segmentation",
+    "rejected",
+    "approved_for_downstream_segmentation",
     "good_focus",
     "acceptable_focus",
     "bad_focus",
@@ -136,6 +150,80 @@ class LabelStore:
                     number_rejected INTEGER NOT NULL,
                     mean_center_focus_score REAL NOT NULL,
                     mean_defocused_area_fraction REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fusion_runs (
+                    id INTEGER PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    input_folder TEXT NOT NULL,
+                    output_folder TEXT NOT NULL,
+                    number_of_series INTEGER NOT NULL,
+                    mean_fusion_confidence REAL NOT NULL,
+                    mean_unresolved_patch_fraction REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fusion_parameters (
+                    id INTEGER PRIMARY KEY,
+                    fusion_run_id INTEGER NOT NULL,
+                    parameter_values TEXT NOT NULL,
+                    FOREIGN KEY(fusion_run_id) REFERENCES fusion_runs(id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fused_outputs (
+                    id INTEGER PRIMARY KEY,
+                    fusion_run_id INTEGER,
+                    image_id INTEGER NOT NULL,
+                    num_z INTEGER NOT NULL,
+                    image_height INTEGER NOT NULL,
+                    image_width INTEGER NOT NULL,
+                    patch_size INTEGER NOT NULL,
+                    patch_stride INTEGER NOT NULL,
+                    number_of_patches INTEGER NOT NULL,
+                    mean_fusion_confidence REAL NOT NULL,
+                    unresolved_patch_fraction REAL NOT NULL,
+                    selected_z_min INTEGER NOT NULL,
+                    selected_z_max INTEGER NOT NULL,
+                    selected_z_mean REAL NOT NULL,
+                    selected_z_std REAL NOT NULL,
+                    fused_image_path TEXT NOT NULL,
+                    z_map_path TEXT NOT NULL,
+                    confidence_map_path TEXT NOT NULL,
+                    warning_flags TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(fusion_run_id) REFERENCES fusion_runs(id),
+                    FOREIGN KEY(image_id) REFERENCES images(id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS patch_focus_scores (
+                    id INTEGER PRIMARY KEY,
+                    fused_output_id INTEGER NOT NULL,
+                    focus_scores_path TEXT NOT NULL,
+                    FOREIGN KEY(fused_output_id) REFERENCES fused_outputs(id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS region_annotations (
+                    id INTEGER PRIMARY KEY,
+                    image_id INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    geometry_json TEXT NOT NULL,
+                    comments TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(image_id) REFERENCES images(id)
                 )
                 """
             )
@@ -254,6 +342,80 @@ class LabelStore:
                     else 0.0,
                 ),
             )
+
+    def record_fusion_run(
+        self,
+        parameter_values: dict[str, Any],
+        input_folder: Path,
+        output_folder: Path,
+        result_table: pd.DataFrame,
+    ) -> int:
+        timestamp = now_iso()
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO fusion_runs (
+                    timestamp, input_folder, output_folder, number_of_series,
+                    mean_fusion_confidence, mean_unresolved_patch_fraction
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    timestamp,
+                    str(input_folder),
+                    str(output_folder),
+                    int(len(result_table)),
+                    float(result_table["mean_fusion_confidence"].mean())
+                    if not result_table.empty
+                    else 0.0,
+                    float(result_table["unresolved_patch_fraction"].mean())
+                    if not result_table.empty
+                    else 0.0,
+                ),
+            )
+            run_id = int(cursor.lastrowid)
+            conn.execute(
+                """
+                INSERT INTO fusion_parameters (fusion_run_id, parameter_values)
+                VALUES (?, ?)
+                """,
+                (run_id, json.dumps(parameter_values, default=str, sort_keys=True)),
+            )
+            for _, row in result_table.iterrows():
+                image_id = self._image_id(conn, row)
+                conn.execute(
+                    """
+                    INSERT INTO fused_outputs (
+                        fusion_run_id, image_id, num_z, image_height, image_width,
+                        patch_size, patch_stride, number_of_patches,
+                        mean_fusion_confidence, unresolved_patch_fraction,
+                        selected_z_min, selected_z_max, selected_z_mean, selected_z_std,
+                        fused_image_path, z_map_path, confidence_map_path, warning_flags,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        image_id,
+                        int(row["num_z"]),
+                        int(row["image_height"]),
+                        int(row["image_width"]),
+                        int(row["patch_size"]),
+                        int(row["patch_stride"]),
+                        int(row["num_patches"] if "num_patches" in row else row["number_of_patches"]),
+                        float(row["mean_fusion_confidence"]),
+                        float(row["unresolved_patch_fraction"]),
+                        int(row["selected_z_min"]),
+                        int(row["selected_z_max"]),
+                        float(row["selected_z_mean"]),
+                        float(row["selected_z_std"]),
+                        str(row["fused_image_path"]),
+                        str(row["z_map_path"]),
+                        str(row["confidence_map_path"]),
+                        str(row["warning_flags"] or ""),
+                        timestamp,
+                    ),
+                )
+            return run_id
 
     def _image_id(self, conn: sqlite3.Connection, row: pd.Series) -> int:
         position = None if pd.isna(row.get("position_index")) else int(row["position_index"])

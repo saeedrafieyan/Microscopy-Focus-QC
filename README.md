@@ -1,9 +1,9 @@
 # chip_focus_qc
 
-`chip_focus_qc` is a production-oriented microscopy focus QC pipeline for Nikon
-ND2 z-stack files from cell-culture chips. It ranks image series using local
-patch focus metrics while making the biologically important center region more
-important than chip borders, debris, bubbles, or other sharp non-cell artifacts.
+`chip_focus_qc` is a production-oriented microscopy focus QC and all-in-focus
+fusion pipeline for Nikon ND2 z-stack files from cell-culture chips. It scores
+local focus across z, selects the best local z-plane per overlapping patch, and
+reconstructs a single fused image with smooth overlap-add blending.
 
 The pipeline does not train a deep learning model. It uses interpretable focus
 metrics and preserves ND2 metadata alongside the QC outputs.
@@ -32,16 +32,41 @@ pip install PySide6
 On machines where PyQt6 is known to work, you can force it with
 `CHIP_FOCUS_QC_QT_API=pyqt6`.
 
-## Run
+## Run Fusion
 
 ```bash
-python -m chip_focus_qc --input ./data_nd2 --output ./outputs --center-weight 0.7 --patch-size 96
+python -m chip_focus_qc fuse --input ./pictures --output ./outputs --patch-size 96 --patch-stride 48
 ```
 
-You can also use the installed console command:
+For adaptive mode, let the engine select patch size, stride, algorithm, and
+resource settings per z-stack:
 
 ```bash
-chip-focus-qc --input ./data_nd2 --output ./outputs
+python -m chip_focus_qc fuse --input ./pictures --output ./outputs --mode auto --device auto
+```
+
+Available presets are `auto`, `fast`, `balanced`, `quality`, `low_memory`, and
+`microscope_online_prototype`. Resource controls include `--device`,
+`--target-cpu-fraction`, `--target-memory-fraction`, `--max-workers`,
+`--chunk-size`, and `--gpu-memory-fraction`.
+
+For backward compatibility, omitting the subcommand now runs the default
+workflow, which is fusion:
+
+```bash
+python -m chip_focus_qc --input ./pictures --output ./outputs
+```
+
+The legacy best-z QC workflow is still available:
+
+```bash
+python -m chip_focus_qc qc --input ./pictures --output ./outputs --patch-size 96
+```
+
+You can also use the installed console command for the default workflow:
+
+```bash
+chip-focus-qc fuse --input ./pictures --output ./outputs
 ```
 
 The default configuration lives at:
@@ -52,26 +77,57 @@ configs/focus_qc.yaml
 
 ## Outputs
 
-The pipeline writes:
+The fusion workflow writes:
 
-- `outputs/focus_scores.csv`
-- `outputs/focus_scores.parquet`
-- `outputs/previews/<file>_best_z.png`
-- `outputs/heatmaps/<file>_focus_heatmap.png`
-- `outputs/masks/<file>_defocused_mask.png`
-- `outputs/center_weights/<file>_center_weight_map.png`
+- `outputs/fused_images/<series>_fused.tif`
+- `outputs/z_maps/<series>_z_map.npy` and `.png`
+- `outputs/confidence_maps/<series>_confidence_map.npy` and `.png`
+- `outputs/best_z_references/<series>_best_z_reference.png`
+- `outputs/focus_scores/fusion_scores.csv`
+- `outputs/focus_scores/fusion_scores.parquet`
+- `outputs/focus_scores/<series>_patch_focus_scores.npz`
+- `outputs/algorithm_comparisons/<series>_algorithm_report.json`
+- `outputs/previews/<series>_fused.png`
+- `outputs/heatmaps/<series>_focus_heatmap.png`
+- `outputs/masks/<series>_defocused_mask.png`
+- `outputs/center_weights/<series>_center_weight_map.png`
 - `outputs/focus_curves/<file>_focus_curve.json`
 - `outputs/reports/focus_qc_report.html`
+- `outputs/reports/fusion_report.html`
 - `outputs/metadata/<series>_metadata.json`
+- `outputs/labels/qc_labels.sqlite`
+- `outputs/logs/fusion_parameters.json`
+- `outputs/logs/performance_summary.json`
+- `outputs/metadata/output_manifest.json`
 
 The score table includes file identity, channel, time index, position index,
 best global z-plane, best center-region z-plane, focus scores, defocused area
 fraction, z-consistency, signal-to-noise proxy, recommendation, and warning
 flags.
 
-The score table also includes image dimensions, patch grid dimensions, number
-of z-planes, number of channels, number of timepoints, number of positions, and
-total patches analyzed.
+The fusion score table includes file identity, channel, time index, position,
+number of z-planes, image size, patch size/stride, number of patches, mean
+fusion confidence, unresolved patch fraction, selected-z statistics, selected
+algorithm, fusion mode, resource/backend fields, automatic QC status, output
+paths, and warning flags.
+
+## Fusion Method
+
+Fusion uses overlapping patches. For every patch location, the pipeline computes
+multiple focus metrics across all z-planes, combines normalized metric scores,
+selects the best-focused z-plane, estimates confidence from the best-vs-second
+score gap, optionally smooths the selected-z map, and reconstructs the image:
+
+```text
+fused_sum += selected_patch * blending_window
+weight_sum += blending_window
+fused_image = fused_sum / weight_sum
+```
+
+Supported blending windows are `hann`, `gaussian`, `cosine`, and `uniform`.
+The fused image is intended for visualization, segmentation, counting, tracking
+preprocessing, and morphology analysis. It should not be treated as raw
+quantitative intensity data unless validated.
 
 ## Running the GUI
 
@@ -89,58 +145,71 @@ chip-focus-qc-gui
 
 The GUI has two workflows:
 
-- **Review existing results**: select an existing `focus_scores.csv` plus the
-  output folders for previews, heatmaps, metadata, masks, center-weight maps,
-  and focus curves.
-- **Re-run QC**: choose an input ND2 folder, an output folder, edit QC
+- **Review existing results**: select the input ND2 folder and output folder;
+  the GUI infers `focus_scores/fusion_scores.csv` and all internal subfolders
+  automatically.
+- **Run fusion**: choose an input ND2 folder, an output folder, edit fusion/QC
   parameters, and run the same backend used by the CLI in a background thread.
 
-The left panel lists files/series with center score, recommendation, and warning
-flags. The center panel shows the selected preview. The right panel shows focus
-heatmaps, defocused patch masks, center-weight maps, metadata, overlay toggles,
-QC parameters, and human review labels.
+The GUI tabs are:
+
+- Input/Run
+- Fused Image Review
+- Z-map / Confidence
+- Parameters
+- Human Labels
+- Reports
+
+The file list shows mean fusion confidence, unresolved patch fraction, selected
+z range, and warning flags.
 
 ## Reviewing Focus QC Results
 
 Select a row in the file list to inspect:
 
-- best center z-plane preview
-- focus heatmap
-- defocused patch mask
-- center-weight map
+- fused image
+- raw/best-single-z reference preview when available
+- selected z-map
+- confidence map
 - metadata summary
-- per-z global and center focus scores
+- fusion report text
 
-The best global z-plane and best center z-plane are both shown so reviewers can
-spot cases where borders or debris drove the global metric.
+The z-map and confidence map help reviewers spot wrong patch selections,
+block artifacts, remaining unfocused regions, and sharp debris/bubbles selected
+as focus.
 
 ## Tuning Parameters
 
 The parameter panel exposes:
 
 - patch size
+- patch stride
+- fusion blending window
 - center weight and center sigma
 - defocus threshold mode and value
 - metric weights for Laplacian, Tenengrad/Sobel, high-frequency energy, local
   contrast, and optional blur effect
 - z-consistency penalty
+- z smoothing and registration controls
+- fusion confidence thresholds
+- output dtype and save options
 - recommendation thresholds
 
-When QC is re-run from the GUI, the run is recorded in
-`outputs/qc_labels.sqlite` in the `parameter_runs` table.
+When fusion is run from the GUI, the run is recorded in
+`outputs/labels/qc_labels.sqlite` in the fusion tables.
 
 ## Saving Human Labels
 
-For each image/series, a reviewer can mark labels such as `good_focus`,
-`wrong_best_z`, `tilted_sample`, `edge_artifact`, `bubble_or_debris`, or
-`good_for_cell_counting`. Reviewers can accept the recommended best z-plane,
-override it manually, add comments, reject a sample, or approve it for
-downstream segmentation.
+For each fused image, a reviewer can mark labels such as `good_fusion`,
+`wrong_patch_selection`, `block_artifacts`, `debris_selected`,
+`bubble_selected`, `unfocused_regions_remain`, `good_for_cell_segmentation`,
+or `bad_for_cell_segmentation`. Reviewers can add comments, reject a sample,
+or approve it for downstream segmentation.
 
 Labels are saved to:
 
 ```text
-outputs/qc_labels.sqlite
+outputs/labels/qc_labels.sqlite
 ```
 
 ## Exporting Labels
@@ -148,8 +217,8 @@ outputs/qc_labels.sqlite
 Click **Export labels** in the GUI to write:
 
 ```text
-outputs/human_labels.csv
-outputs/human_labels.parquet
+outputs/labels/human_labels.csv
+outputs/labels/human_labels.parquet
 ```
 
 These exports can be joined with downstream segmentation or tracking results
