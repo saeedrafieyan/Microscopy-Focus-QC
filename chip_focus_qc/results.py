@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from chip_focus_qc.schema import CSV_COLUMNS
+
+
+def load_focus_scores(csv_path: Path) -> pd.DataFrame:
+    """Load and validate a focus score CSV produced by the QC pipeline."""
+
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Focus score CSV not found: {csv_path}")
+    table = pd.read_csv(csv_path)
+    missing = [column for column in CSV_COLUMNS if column not in table.columns]
+    if missing:
+        raise ValueError(f"Malformed focus score CSV. Missing columns: {missing}")
+    return table
+
+
+def preview_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "previews" / f"{label}_best_z.png"
+
+
+def heatmap_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "heatmaps" / f"{label}_focus_heatmap.png"
+
+
+def metadata_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "metadata" / f"{label}_metadata.json"
+
+
+def defocused_mask_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "masks" / f"{label}_defocused_mask.png"
+
+
+def center_weight_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "center_weights" / f"{label}_center_weight_map.png"
+
+
+def focus_curve_path_for_row(output_dir: Path, row: pd.Series) -> Path:
+    label = _series_label(row)
+    return output_dir / "focus_curves" / f"{label}_focus_curve.json"
+
+
+def _series_label(row: pd.Series) -> str:
+    stem = Path(str(row["file_name"])).stem
+    pos = "none" if pd.isna(row["position_index"]) else str(int(row["position_index"]))
+    return f"{stem}_T{int(row['time_index'])}_C{int(row['channel'])}_P{pos}"

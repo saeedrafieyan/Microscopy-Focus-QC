@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import os
+
+QT_BACKEND = os.environ.get("CHIP_FOCUS_QC_QT_API", "pyside6").lower()
+
+if QT_BACKEND == "pyqt6":
+    from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal as Signal
+    from PyQt6.QtGui import QPixmap
+    from PyQt6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QDoubleSpinBox,
+        QFileDialog,
+        QFormLayout,
+        QGraphicsPixmapItem,
+        QGraphicsScene,
+        QGraphicsView,
+        QGroupBox,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QMessageBox,
+        QProgressBar,
+        QPushButton,
+        QSpinBox,
+        QSplitter,
+        QTabWidget,
+        QTableWidget,
+        QTableWidgetItem,
+        QTextEdit,
+        QVBoxLayout,
+        QWidget,
+    )
+else:
+    QT_BACKEND = "PySide6"
+    from PySide6.QtCore import QObject, Qt, QThread, Signal
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QComboBox,
+        QDoubleSpinBox,
+        QFileDialog,
+        QFormLayout,
+        QGraphicsPixmapItem,
+        QGraphicsScene,
+        QGraphicsView,
+        QGroupBox,
+        QHBoxLayout,
+        QHeaderView,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QMessageBox,
+        QProgressBar,
+        QPushButton,
+        QSpinBox,
+        QSplitter,
+        QTabWidget,
+        QTableWidget,
+        QTableWidgetItem,
+        QTextEdit,
+        QVBoxLayout,
+        QWidget,
+    )

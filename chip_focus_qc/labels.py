@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+
+LABEL_COLUMNS = [
+    "file_name",
+    "file_path",
+    "channel",
+    "time_index",
+    "position_index",
+    "label",
+    "accepted_recommended_z",
+    "manual_best_z",
+    "comments",
+    "rejected",
+    "approved_for_downstream_segmentation",
+    "created_at",
+    "updated_at",
+]
+
+REVIEW_LABELS = [
+    "good_focus",
+    "acceptable_focus",
+    "bad_focus",
+    "wrong_best_z",
+    "tilted_sample",
+    "edge_artifact",
+    "bubble_or_debris",
+    "low_signal",
+    "wrong_channel",
+    "good_for_cell_counting",
+    "bad_for_cell_counting",
+]
+
+
+@dataclass(slots=True)
+class HumanLabel:
+    file_name: str
+    file_path: str
+    channel: int
+    time_index: int
+    position_index: int | None
+    label: str
+    accepted_recommended_z: bool
+    manual_best_z: int | None
+    comments: str
+    rejected: bool
+    approved_for_downstream_segmentation: bool
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class LabelStore:
+    """SQLite storage for human focus QC labels and parameter run history."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path)
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS images (
+                    id INTEGER PRIMARY KEY,
+                    file_name TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    channel INTEGER NOT NULL,
+                    time_index INTEGER NOT NULL,
+                    position_index INTEGER,
+                    UNIQUE(file_path, channel, time_index, position_index)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS focus_qc_results (
+                    id INTEGER PRIMARY KEY,
+                    image_id INTEGER NOT NULL,
+                    best_z_global INTEGER NOT NULL,
+                    best_z_center INTEGER NOT NULL,
+                    center_focus_score REAL NOT NULL,
+                    global_focus_score REAL NOT NULL,
+                    defocused_area_fraction REAL NOT NULL,
+                    z_consistency_score REAL NOT NULL,
+                    recommended_for_downstream_analysis INTEGER NOT NULL,
+                    warning_flags TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(image_id) REFERENCES images(id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS human_labels (
+                    id INTEGER PRIMARY KEY,
+                    image_id INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    accepted_recommended_z INTEGER NOT NULL,
+                    manual_best_z INTEGER,
+                    comments TEXT NOT NULL,
+                    rejected INTEGER NOT NULL,
+                    approved_for_downstream_segmentation INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(image_id) REFERENCES images(id)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS parameter_runs (
+                    id INTEGER PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    parameter_values TEXT NOT NULL,
+                    input_folder TEXT NOT NULL,
+                    output_folder TEXT NOT NULL,
+                    number_of_files_processed INTEGER NOT NULL,
+                    number_recommended INTEGER NOT NULL,
+                    number_rejected INTEGER NOT NULL,
+                    mean_center_focus_score REAL NOT NULL,
+                    mean_defocused_area_fraction REAL NOT NULL
+                )
+                """
+            )
+
+    def upsert_focus_results(self, table: pd.DataFrame) -> None:
+        timestamp = now_iso()
+        with self._connect() as conn:
+            for _, row in table.iterrows():
+                image_id = self._image_id(conn, row)
+                conn.execute(
+                    """
+                    INSERT INTO focus_qc_results (
+                        image_id, best_z_global, best_z_center, center_focus_score,
+                        global_focus_score, defocused_area_fraction, z_consistency_score,
+                        recommended_for_downstream_analysis, warning_flags, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        image_id,
+                        int(row["best_z_global"]),
+                        int(row["best_z_center"]),
+                        float(row["center_focus_score"]),
+                        float(row["global_focus_score"]),
+                        float(row["defocused_area_fraction"]),
+                        float(row["z_consistency_score"]),
+                        int(bool(row["recommended_for_downstream_analysis"])),
+                        str(row["warning_flags"] or ""),
+                        timestamp,
+                    ),
+                )
+
+    def save_human_label(self, label: HumanLabel) -> None:
+        created = label.created_at or now_iso()
+        updated = now_iso()
+        row = pd.Series(
+            {
+                "file_name": label.file_name,
+                "file_path": label.file_path,
+                "channel": label.channel,
+                "time_index": label.time_index,
+                "position_index": label.position_index,
+            }
+        )
+        with self._connect() as conn:
+            image_id = self._image_id(conn, row)
+            conn.execute(
+                """
+                INSERT INTO human_labels (
+                    image_id, label, accepted_recommended_z, manual_best_z, comments,
+                    rejected, approved_for_downstream_segmentation, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    image_id,
+                    label.label,
+                    int(label.accepted_recommended_z),
+                    label.manual_best_z,
+                    label.comments,
+                    int(label.rejected),
+                    int(label.approved_for_downstream_segmentation),
+                    created,
+                    updated,
+                ),
+            )
+
+    def export_labels(self, output_dir: Path) -> pd.DataFrame:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with self._connect() as conn:
+            table = pd.read_sql_query(
+                """
+                SELECT i.file_name, i.file_path, i.channel, i.time_index, i.position_index,
+                       h.label, h.accepted_recommended_z, h.manual_best_z, h.comments,
+                       h.rejected, h.approved_for_downstream_segmentation,
+                       h.created_at, h.updated_at
+                FROM human_labels h
+                JOIN images i ON i.id = h.image_id
+                ORDER BY h.updated_at DESC
+                """,
+                conn,
+            )
+        table.to_csv(output_dir / "human_labels.csv", index=False)
+        table.to_parquet(output_dir / "human_labels.parquet", index=False)
+        return table
+
+    def record_parameter_run(
+        self,
+        parameter_values: dict[str, Any],
+        input_folder: Path,
+        output_folder: Path,
+        result_table: pd.DataFrame,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO parameter_runs (
+                    timestamp, parameter_values, input_folder, output_folder,
+                    number_of_files_processed, number_recommended, number_rejected,
+                    mean_center_focus_score, mean_defocused_area_fraction
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_iso(),
+                    json.dumps(parameter_values, default=str, sort_keys=True),
+                    str(input_folder),
+                    str(output_folder),
+                    int(len(result_table)),
+                    int(result_table["recommended_for_downstream_analysis"].sum())
+                    if not result_table.empty
+                    else 0,
+                    int((~result_table["recommended_for_downstream_analysis"].astype(bool)).sum())
+                    if not result_table.empty
+                    else 0,
+                    float(result_table["center_focus_score"].mean()) if not result_table.empty else 0.0,
+                    float(result_table["defocused_area_fraction"].mean())
+                    if not result_table.empty
+                    else 0.0,
+                ),
+            )
+
+    def _image_id(self, conn: sqlite3.Connection, row: pd.Series) -> int:
+        position = None if pd.isna(row.get("position_index")) else int(row["position_index"])
+        cursor = conn.execute(
+            """
+            SELECT id FROM images
+            WHERE file_path = ?
+              AND channel = ?
+              AND time_index = ?
+              AND (position_index IS ? OR position_index = ?)
+            """,
+            (str(row["file_path"]), int(row["channel"]), int(row["time_index"]), position, position),
+        )
+        existing = cursor.fetchone()
+        if existing is not None:
+            return int(existing[0])
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO images (
+                file_name, file_path, channel, time_index, position_index
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                str(row["file_name"]),
+                str(row["file_path"]),
+                int(row["channel"]),
+                int(row["time_index"]),
+                position,
+            ),
+        )
+        cursor = conn.execute(
+            """
+            SELECT id FROM images
+            WHERE file_path = ?
+              AND channel = ?
+              AND time_index = ?
+              AND (position_index IS ? OR position_index = ?)
+            """,
+            (str(row["file_path"]), int(row["channel"]), int(row["time_index"]), position, position),
+        )
+        return int(cursor.fetchone()[0])
+
+
+def effective_best_z(recommended_z: int, manual_best_z: int | None) -> int:
+    """Return the manual z-plane override when present; otherwise the recommendation."""
+
+    return recommended_z if manual_best_z is None else manual_best_z
