@@ -65,8 +65,9 @@ class ParameterPanel(QGroupBox):
     def __init__(self, config: FocusQCConfig) -> None:
         super().__init__("QC parameters")
         self.mode = QComboBox()
-        self.mode.addItems(["auto", "fast", "balanced", "quality", "low_memory", "microscope_online_prototype"])
-        self.mode.setCurrentText(config.mode)
+        self.mode.addItems(["auto", "fast_preview", "balanced", "quality", "baseline"])
+        self.mode.setCurrentText(config.mode if config.mode in
+                                ("auto", "fast_preview", "balanced", "quality", "baseline") else "auto")
         self.device = QComboBox()
         self.device.addItems(["auto", "cpu", "cuda"])
         self.device.setCurrentText(config.device)
@@ -135,35 +136,51 @@ class ParameterPanel(QGroupBox):
         self.max_defocused_area_fraction = self._threshold_box(config.max_defocused_area_fraction)
         self.min_z_consistency_score = self._threshold_box(config.min_z_consistency_score)
 
-        layout = QFormLayout()
-        layout.addRow("Mode preset", self.mode)
-        layout.addRow("Device", self.device)
-        layout.addRow("Algorithm", self.algorithm)
-        layout.addRow("Patch size", self.patch_size)
-        layout.addRow("Patch stride", self.patch_stride)
-        layout.addRow("Fusion window", self.fusion_window_type)
-        layout.addRow("Center weight", self.center_weight)
-        layout.addRow("Center sigma", self.center_sigma)
-        layout.addRow("Defocus threshold mode", self.defocus_threshold_mode)
-        layout.addRow("Defocus threshold value", self.defocus_threshold_value)
-        layout.addRow("Laplacian weight", self.laplacian_weight)
-        layout.addRow("Tenengrad/Sobel weight", self.tenengrad_weight)
-        layout.addRow("High-frequency weight", self.high_frequency_weight)
-        layout.addRow("Local contrast weight", self.local_contrast_weight)
-        layout.addRow("Blur-effect weight", self.blur_effect_weight)
-        layout.addRow(self.z_smoothing_enabled)
-        layout.addRow("Z smoothing strength", self.z_smoothing_strength)
-        layout.addRow(self.registration_enabled)
-        layout.addRow("Registration method", self.registration_method)
-        layout.addRow("Min fusion confidence", self.min_fusion_confidence)
-        layout.addRow("Max unresolved fraction", self.max_unresolved_patch_fraction)
-        layout.addRow("Output dtype", self.output_dtype)
-        layout.addRow(self.save_tiff)
-        layout.addRow(self.save_png_preview)
-        layout.addRow("Z consistency penalty", self.z_consistency_penalty)
-        layout.addRow("Min center focus", self.min_center_focus_score)
-        layout.addRow("Max defocused fraction", self.max_defocused_area_fraction)
-        layout.addRow("Min z consistency", self.min_z_consistency_score)
+        # Simple controls: end users mainly choose the mode (auto-selects the rest).
+        simple = QFormLayout()
+        simple.addRow("Mode", self.mode)
+        simple.addRow(QLabel("In auto/balanced/quality the other parameters are selected\n"
+                             "automatically per z-stack. Open Advanced only to override."))
+
+        # Advanced controls: hidden/disabled by default, for power users.
+        self.advanced_group = QGroupBox("Advanced parameters (override auto-selection)")
+        self.advanced_group.setCheckable(True)
+        self.advanced_group.setChecked(False)
+        adv = QFormLayout()
+        adv.addRow("Device", self.device)
+        adv.addRow("Algorithm", self.algorithm)
+        adv.addRow("Patch size", self.patch_size)
+        adv.addRow("Patch stride", self.patch_stride)
+        adv.addRow("Fusion window", self.fusion_window_type)
+        adv.addRow("Center weight", self.center_weight)
+        adv.addRow("Center sigma", self.center_sigma)
+        adv.addRow("Defocus threshold mode", self.defocus_threshold_mode)
+        adv.addRow("Defocus threshold value", self.defocus_threshold_value)
+        adv.addRow("Laplacian weight", self.laplacian_weight)
+        adv.addRow("Tenengrad/Sobel weight", self.tenengrad_weight)
+        adv.addRow("High-frequency weight", self.high_frequency_weight)
+        adv.addRow("Local contrast weight", self.local_contrast_weight)
+        adv.addRow("Blur-effect weight", self.blur_effect_weight)
+        adv.addRow(self.z_smoothing_enabled)
+        adv.addRow("Z smoothing strength", self.z_smoothing_strength)
+        adv.addRow(self.registration_enabled)
+        adv.addRow("Registration method", self.registration_method)
+        adv.addRow("Min fusion confidence", self.min_fusion_confidence)
+        adv.addRow("Max unresolved fraction", self.max_unresolved_patch_fraction)
+        adv.addRow("Output dtype", self.output_dtype)
+        adv.addRow(self.save_tiff)
+        adv.addRow(self.save_png_preview)
+        adv.addRow("Z consistency penalty", self.z_consistency_penalty)
+        adv.addRow("Min center focus", self.min_center_focus_score)
+        adv.addRow("Max defocused fraction", self.max_defocused_area_fraction)
+        adv.addRow("Min z consistency", self.min_z_consistency_score)
+        self.advanced_group.setLayout(adv)
+
+        layout = QVBoxLayout()
+        wrapper = QWidget()
+        wrapper.setLayout(simple)
+        layout.addWidget(wrapper)
+        layout.addWidget(self.advanced_group)
         self.setLayout(layout)
 
     def _weight_box(self, value: float) -> QDoubleSpinBox:
@@ -183,7 +200,10 @@ class ParameterPanel(QGroupBox):
         return box
 
     def to_config_overrides(self) -> dict[str, object]:
+        # Advanced unchecked => keep adaptive auto-selection; checked => use manual values.
+        advanced = self.advanced_group.isChecked()
         return {
+            "auto_parameters": not advanced,
             "patch_size": self.patch_size.value(),
             "mode": self.mode.currentText(),
             "device": self.device.currentText(),

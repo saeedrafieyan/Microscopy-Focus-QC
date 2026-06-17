@@ -1,12 +1,77 @@
-# chip_focus_qc
+# Microscopy-Focus-QC
 
-`chip_focus_qc` is a production-oriented microscopy focus QC and all-in-focus
-fusion pipeline for Nikon ND2 z-stack files from cell-culture chips. It scores
-local focus across z, selects the best local z-plane per overlapping patch, and
+**Microscopy-Focus-QC** is a microscopy focus QC and all-in-focus fusion
+pipeline for Nikon ND2 z-stack files from cell-culture chips. It scores local
+focus across z, selects the best local z-plane per overlapping patch, and
 reconstructs a single fused image with smooth overlap-add blending.
+
+> The Python package/module path is `chip_focus_qc` (kept for backward
+> compatibility). "Microscopy-Focus-QC" is the user-facing project name used in
+> the GUI, reports, and documentation.
 
 The pipeline does not train a deep learning model. It uses interpretable focus
 metrics and preserves ND2 metadata alongside the QC outputs.
+
+### Algorithm honesty and current limitations
+
+Fusion algorithms expose explicit status metadata (`stable`, `experimental`,
+`placeholder`, `stub`, `unavailable`), recorded in `fusion_scores.csv`, the
+output manifest, and reports:
+
+| Algorithm | Status | Notes |
+|-----------|--------|-------|
+| `patch` (patch focus blending) | stable | Real overlapping patch overlap-add fusion. |
+| `max_focus` | stable | Fast per-pixel max-gradient z selection. |
+| `best_z` | stable | Single best global z-plane baseline. |
+| `pyramid` | **placeholder** | Not implemented; falls back to `patch` with a recorded reason. |
+| `wavelet` | **placeholder** | Not implemented; requires PyWavelets; falls back to `patch`. |
+| `deep_edof` | **stub** | Interface only; blocked from running until a validated model is configured. |
+
+When a requested method cannot honestly run, the engine falls back to a real
+method and records `algorithm_fallback_reason`. Quality mode requests `pyramid`
+and, because it is a placeholder, falls back to stronger `patch` settings while
+recording `quality_mode_fallback_to_patch`.
+
+**GPU:** a CUDA device is *detected and logged* for future use, but **no fusion
+algorithm currently runs on a GPU**. All algorithms execute on the CPU
+(`numpy_cpu` backend). `--device cuda` does not accelerate processing; `--require-gpu`
+fails fast rather than implying acceleration.
+
+### Phase 1.7 validation status
+
+Phase 1.7 implements **real region-aware fusion** (biological-ROI / cell-texture /
+hardware-edge / artifact masks, region-aware focus-improvement metrics,
+confidence- and artifact-aware blending, adaptive per-stack parameters) and a
+**real multi-scale Laplacian pyramid** fusion algorithm (not a wrapper around
+max-focus).
+
+On the **currently available ND2 validation set, the pipeline recommends the
+best-z reference for every true multi-z stack** — fused images are not better than
+best-z in biologically relevant regions on this data. **This does not mean the
+fusion engine failed.** The available dataset is not suited to proving fusion
+benefit: half the files are single-z, and the multi-z stacks are dominated by chip
+hardware with sparse, low-contrast cells and weak focus variation across z. The
+region-aware metrics correctly detect the absence of complementary focus
+information and route to best-z.
+
+Fused images are **computational reconstructions**. Use a fused image only when the
+region-aware metrics (`biological_roi_focus_improvement`,
+`cell_texture_focus_improvement`, `confidence_weighted_focus_improvement`) and the
+recorded `recommended_output_type` support it. Never treat a fused image as raw
+quantitative intensity data without assay-specific validation.
+
+### Required validation dataset
+
+To properly validate fusion benefit, acquire z-stacks that actually contain
+complementary focus information:
+
+- **True multi-z stacks only** (exclude single-plane acquisitions).
+- **Cell-rich fields** (dense, biologically relevant content, not empty chip area).
+- **Visible focus variation across regions** (e.g. tilted samples where different
+  areas are sharp on different planes).
+- **15 to 40 z-planes** where possible.
+- **Metadata including** z-step size, objective, exposure, channel, and a
+  human-provided **manual best-z** per field for ground-truth comparison.
 
 ## Install
 

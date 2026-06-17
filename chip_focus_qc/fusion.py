@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from chip_focus_qc.config import FocusQCConfig
+from chip_focus_qc.core.metrics import block_artifact_score, z_map_smoothness
 from chip_focus_qc.metrics import EPS, MetricMaps, compute_patch_metric_maps, normalize_metric_stack
 from chip_focus_qc.visualization import save_preview_png
 
@@ -41,6 +42,13 @@ class FusionResult:
     z_map_smoothness: float
     block_artifact_score: float
     warning_flags: list[str]
+    # Phase 1.7 traceability (defaults so other algorithms need not set them).
+    z_map_noise_before: float = 0.0
+    z_map_noise_after: float = 0.0
+    z_map_smoothness_before: float = 1.0
+    z_map_smoothness_after: float = 1.0
+    confidence_weighting_used: bool = False
+    artifact_weighting_used: bool = False
 
 
 def robust_normalize_stack(stack: np.ndarray, p_low: float = 1.0, p_high: float = 99.0) -> np.ndarray:
@@ -187,13 +195,61 @@ def select_z_and_confidence(patch_focus_scores: np.ndarray) -> tuple[np.ndarray,
     return best_z, confidence
 
 
-def smooth_selected_z_map(selected_z: np.ndarray, enabled: bool, strength: float) -> np.ndarray:
-    """Spatially smooth patch z choices to reduce isolated noisy z jumps."""
+def _median_filter_3x3(arr: np.ndarray) -> np.ndarray:
+    padded = np.pad(arr, 1, mode="edge")
+    stack = np.stack(
+        [
+            padded[dy : dy + arr.shape[0], dx : dx + arr.shape[1]]
+            for dy in range(3)
+            for dx in range(3)
+        ],
+        axis=0,
+    )
+    return np.median(stack, axis=0)
 
-    if not enabled or strength <= 0.0 or selected_z.size <= 1:
+
+def smooth_selected_z_map(
+    selected_z: np.ndarray,
+    method: str = "mean",
+    strength: float = 0.5,
+    confidence: np.ndarray | None = None,
+) -> np.ndarray:
+    """Spatially regularize patch z choices.
+
+    Methods:
+      none             - no smoothing
+      mean             - iterative neighborhood averaging (legacy)
+      median           - 3x3 median filter (removes isolated z spikes)
+      confidence_aware - blend toward neighborhood, trusting confident patches
+    """
+
+    if method == "none" or strength <= 0.0 or selected_z.size <= 1:
         return selected_z.astype(np.int16, copy=True)
+
+    if method == "median":
+        out = selected_z.astype(np.float32)
+        for _ in range(max(1, int(round(strength * 2.0)))):
+            out = _median_filter_3x3(out)
+        return np.rint(out).astype(np.int16)
+
     smoothed = selected_z.astype(np.float32)
     iterations = max(1, int(round(strength * 3.0)))
+    if method == "confidence_aware" and confidence is not None and confidence.shape == selected_z.shape:
+        # Low-confidence patches are pulled toward their neighbors more strongly.
+        conf = np.clip(confidence.astype(np.float32), 0.0, 1.0)
+        trust = conf  # high conf -> keep own value
+        for _ in range(iterations):
+            padded = np.pad(smoothed, 1, mode="edge")
+            neighborhood = sum(
+                padded[dy : dy + smoothed.shape[0], dx : dx + smoothed.shape[1]]
+                for dy in range(3)
+                for dx in range(3)
+            ) / 9.0
+            alpha = strength * (1.0 - trust)
+            smoothed = (1.0 - alpha) * smoothed + alpha * neighborhood
+        return np.rint(smoothed).astype(np.int16)
+
+    # mean (legacy)
     for _ in range(iterations):
         padded = np.pad(smoothed, 1, mode="edge")
         neighborhood = sum(
@@ -205,8 +261,33 @@ def smooth_selected_z_map(selected_z: np.ndarray, enabled: bool, strength: float
     return np.rint(smoothed).astype(np.int16)
 
 
-def fuse_stack(stack: np.ndarray, config: FocusQCConfig) -> FusionResult:
-    """Reconstruct a single all-in-focus image from a z-stack with overlap-add blending."""
+def _patch_artifact_fraction(
+    artifact_mask: np.ndarray, grid: PatchGrid
+) -> np.ndarray:
+    """Mean artifact coverage per patch, in [0, 1]."""
+
+    rows, cols = grid.shape
+    frac = np.zeros((rows, cols), dtype=np.float32)
+    size = grid.patch_size
+    for r, y0 in enumerate(grid.y_positions):
+        for c, x0 in enumerate(grid.x_positions):
+            frac[r, c] = float(np.mean(artifact_mask[y0 : y0 + size, x0 : x0 + size]))
+    return frac
+
+
+def fuse_stack(
+    stack: np.ndarray,
+    config: FocusQCConfig,
+    scoring_stack: np.ndarray | None = None,
+    artifact_mask: np.ndarray | None = None,
+) -> FusionResult:
+    """Reconstruct a single all-in-focus image from a z-stack with overlap-add blending.
+
+    ``scoring_stack`` (preprocessed) drives z-selection; fused pixels still come
+    from the robust-normalized raw intensities, so raw intensity is preserved.
+    Blending is confidence- and artifact-aware:
+        final_weight = spatial_window * confidence_weight * artifact_inverse_weight
+    """
 
     raw_stack = np.asarray(stack, dtype=np.float32)
     if raw_stack.ndim != 3:
@@ -214,12 +295,33 @@ def fuse_stack(stack: np.ndarray, config: FocusQCConfig) -> FusionResult:
     if config.registration_enabled:
         raw_stack = register_stack_xy(raw_stack, config.registration_method)
     normalized_stack = robust_normalize_stack(raw_stack)
+    score_stack = (
+        np.asarray(scoring_stack, dtype=np.float32)
+        if scoring_stack is not None
+        else normalized_stack
+    )
     _, height, width = normalized_stack.shape
     grid = overlapping_patch_grid(height, width, config.patch_size, config.patch_stride)
-    patch_scores = compute_patch_focus_scores(normalized_stack, grid, config)
-    selected_z, patch_confidence = select_z_and_confidence(patch_scores)
+    patch_scores = compute_patch_focus_scores(score_stack, grid, config)
+    selected_z_raw, patch_confidence = select_z_and_confidence(patch_scores)
+
+    smoothness_before = z_map_smoothness(selected_z_raw)
+    method = config.z_smoothing_method if config.z_smoothing_enabled else "none"
     selected_z = smooth_selected_z_map(
-        selected_z, enabled=config.z_smoothing_enabled, strength=config.z_smoothing_strength
+        selected_z_raw,
+        method=method,
+        strength=config.z_smoothing_strength,
+        confidence=patch_confidence,
+    )
+    smoothness_after = z_map_smoothness(selected_z)
+
+    # Per-patch blending weights.
+    conf_used = bool(config.confidence_weighted_blending)
+    art_used = bool(config.artifact_aware_blending and artifact_mask is not None)
+    artifact_frac = (
+        _patch_artifact_fraction(np.asarray(artifact_mask, dtype=np.float32) > 0.5, grid)
+        if art_used
+        else None
     )
 
     window = blending_window(grid.patch_size, config.fusion_window_type)
@@ -233,11 +335,17 @@ def fuse_stack(stack: np.ndarray, config: FocusQCConfig) -> FusionResult:
             z = int(selected_z[row_idx, col_idx])
             ys = slice(y0, y0 + grid.patch_size)
             xs = slice(x0, x0 + grid.patch_size)
-            weighted = window
+            conf = float(patch_confidence[row_idx, col_idx])
+            scale = 1.0
+            if conf_used:
+                scale *= max(conf, 0.05)  # low-confidence patches contribute less
+            if art_used:
+                scale *= 1.0 / (1.0 + 3.0 * float(artifact_frac[row_idx, col_idx]))
+            weighted = window * scale
             fused_sum[ys, xs] += normalized_stack[z, ys, xs] * weighted
             weight_sum[ys, xs] += weighted
             z_sum[ys, xs] += float(z) * weighted
-            confidence_sum[ys, xs] += float(patch_confidence[row_idx, col_idx]) * weighted
+            confidence_sum[ys, xs] += conf * weighted
 
     fused = fused_sum / np.maximum(weight_sum, EPS)
     z_full = z_sum / np.maximum(weight_sum, EPS)
@@ -248,7 +356,6 @@ def fuse_stack(stack: np.ndarray, config: FocusQCConfig) -> FusionResult:
         warnings.append("high_unresolved_patch_fraction")
     if float(np.mean(patch_confidence)) < config.min_fusion_confidence:
         warnings.append("low_mean_fusion_confidence")
-    from chip_focus_qc.core.metrics import block_artifact_score, z_map_smoothness
 
     return FusionResult(
         fused_image=fused.astype(np.float32),
@@ -261,9 +368,15 @@ def fuse_stack(stack: np.ndarray, config: FocusQCConfig) -> FusionResult:
         mean_fusion_confidence=float(np.mean(patch_confidence)),
         median_fusion_confidence=float(np.median(patch_confidence)),
         unresolved_patch_fraction=unresolved,
-        z_map_smoothness=z_map_smoothness(selected_z),
+        z_map_smoothness=smoothness_after,
         block_artifact_score=block_artifact_score(fused, grid.patch_size, config.patch_stride),
         warning_flags=warnings,
+        z_map_noise_before=float(1.0 - smoothness_before),
+        z_map_noise_after=float(1.0 - smoothness_after),
+        z_map_smoothness_before=float(smoothness_before),
+        z_map_smoothness_after=float(smoothness_after),
+        confidence_weighting_used=conf_used,
+        artifact_weighting_used=art_used,
     )
 
 

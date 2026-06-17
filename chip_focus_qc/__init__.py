@@ -1,6 +1,15 @@
-"""Center-weighted focus quality control for Nikon ND2 chip microscopy."""
+"""Microscopy-Focus-QC: center-weighted focus QC and all-in-focus fusion for Nikon ND2 chip microscopy."""
 
-from chip_focus_qc.config import FocusQCConfig
-from chip_focus_qc.pipeline import run_pipeline
+#: User-facing project name. Use this in GUI text, reports, and documentation.
+#: The Python package/module path remains ``chip_focus_qc`` for backward compatibility.
+PROJECT_NAME = "Microscopy-Focus-QC"
 
-__all__ = ["FocusQCConfig", "run_pipeline"]
+#: Software version stamped into outputs (CSV, manifest, reports) for traceability.
+__version__ = "0.1.6.dev0"
+
+# Imported after the constants above so submodules can do ``from chip_focus_qc
+# import PROJECT_NAME`` during package initialization without a circular import.
+from chip_focus_qc.config import FocusQCConfig  # noqa: E402
+from chip_focus_qc.pipeline import run_pipeline  # noqa: E402
+
+__all__ = ["FocusQCConfig", "run_pipeline", "PROJECT_NAME", "__version__"]

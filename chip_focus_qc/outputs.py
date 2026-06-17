@@ -8,6 +8,7 @@ OUTPUT_SUBFOLDERS = [
     "fused_images",
     "z_maps",
     "confidence_maps",
+    "region_masks",
     "best_z_references",
     "focus_scores",
     "algorithm_comparisons",
@@ -32,6 +33,7 @@ class OutputLayout:
     fused_images: Path
     z_maps: Path
     confidence_maps: Path
+    region_masks: Path
     best_z_references: Path
     focus_scores: Path
     algorithm_comparisons: Path

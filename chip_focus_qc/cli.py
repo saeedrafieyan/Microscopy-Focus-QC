@@ -20,7 +20,7 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--patch-size", type=int)
-    parser.add_argument("--mode", choices=("auto", "fast", "balanced", "quality", "low_memory", "microscope_online_prototype"))
+    parser.add_argument("--mode", choices=("auto", "fast_preview", "balanced", "quality", "baseline", "fast", "low_memory", "microscope_online_prototype"))
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--resource-profile", choices=("auto", "fast", "balanced", "quality", "low_memory", "low-memory"))
     parser.add_argument("--target-cpu-fraction", type=float)

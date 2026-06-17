@@ -25,12 +25,20 @@ from chip_focus_qc.gui.qt_compat import (
     QWidget,
 )
 
+from chip_focus_qc import PROJECT_NAME, __version__
 from chip_focus_qc.config import FocusQCConfig
 from chip_focus_qc.gui.controllers import QCController
 from chip_focus_qc.gui.models import infer_review_paths
 from chip_focus_qc.gui.widgets import ImageView, LabelPanel, OverlayTogglePanel, ParameterPanel
 from chip_focus_qc.labels import HumanLabel, LabelStore
-from chip_focus_qc.results import confidence_png_path_for_row, fused_preview_path_for_row, z_map_png_path_for_row
+from chip_focus_qc.results import (
+    best_z_reference_path_for_row,
+    confidence_png_path_for_row,
+    fused_preview_path_for_row,
+    z_map_png_path_for_row,
+)
+
+WINDOW_TITLE = f"{PROJECT_NAME} - Focus Fusion QC"
 
 
 class MainWindow(QMainWindow):
@@ -38,7 +46,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Chip Focus Fusion QC")
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(1500, 900)
         self.config = FocusQCConfig()
         self.controller = QCController()
@@ -56,8 +64,17 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.status_label = QLabel("Ready")
 
+        self.header_label = QLabel(f"<b>{PROJECT_NAME}</b> &mdash; all-in-focus fusion QC (v{__version__})")
+        self.qa_note_label = QLabel(
+            "Human QA is optional. Review and labels are not required to produce fused outputs."
+        )
+        self.qa_note_label.setStyleSheet("color: #555;")
+        self.backend_label = QLabel("Backend: CPU (numpy). GPU is detected for future use only; no GPU acceleration is active.")
+        self.backend_label.setStyleSheet("color: #555;")
+
         input_tab = QWidget()
         input_layout = QVBoxLayout()
+        input_layout.addWidget(self.header_label)
         for label, edit in (
             ("Input ND2 folder", self.input_dir_edit),
             ("Output folder", self.output_dir_edit),
@@ -73,12 +90,23 @@ class MainWindow(QMainWindow):
         input_layout.addWidget(self.rerun_button)
         input_layout.addWidget(self.progress)
         input_layout.addWidget(self.status_label)
+        input_layout.addWidget(self.backend_label)
+        input_layout.addWidget(self.qa_note_label)
         input_tab.setLayout(input_layout)
 
-        self.series_table = QTableWidget(0, 5)
-        self.series_table.setHorizontalHeaderLabels(
-            ["File", "Algorithm", "QC", "Mean confidence", "Warnings"]
-        )
+        self.series_columns = [
+            "File",
+            "Mode",
+            "Algorithm",
+            "QC",
+            "Recommended",
+            "Benefit",
+            "ROI focus Δ",
+            "Mean conf.",
+            "Warnings",
+        ]
+        self.series_table = QTableWidget(0, len(self.series_columns))
+        self.series_table.setHorizontalHeaderLabels(self.series_columns)
         self.series_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
 
         self.fused_view = ImageView()
@@ -172,13 +200,28 @@ class MainWindow(QMainWindow):
     def _set_table(self, table: pd.DataFrame) -> None:
         self.table = table
         self.series_table.setRowCount(len(table))
+
+        def _cell(name: str, default: str = "") -> str:
+            if name in row and not pd.isna(row[name]):
+                return str(row[name])
+            return default
+
         for idx, row in table.iterrows():
+            improvement = _cell("biological_roi_focus_improvement")
+            try:
+                improvement = f"{float(improvement):+.3f}"
+            except ValueError:
+                pass
             values = [
-                row["file_name"],
-                str(row["selected_algorithm"]),
-                str(row["auto_qc_status"]),
+                _cell("file_name"),
+                _cell("auto_config_mode"),
+                _cell("selected_algorithm"),
+                _cell("auto_qc_status"),
+                _cell("recommended_output_type"),
+                _cell("fusion_benefit_status"),
+                improvement,
                 f"{float(row['mean_fusion_confidence']):.3f}",
-                str(row["warning_flags"] or ""),
+                _cell("warning_flags"),
             ]
             for col, value in enumerate(values):
                 self.series_table.setItem(idx, col, QTableWidgetItem(value))
@@ -200,14 +243,11 @@ class MainWindow(QMainWindow):
         fused_preview = fused_preview_path_for_row(row)
         z_map = z_map_png_path_for_row(row)
         confidence = confidence_png_path_for_row(row)
-        pos = "none" if pd.isna(row["position_index"]) else str(int(row["position_index"]))
-        reference = self._review_paths().previews_dir / (
-            f"{Path(str(row['file_name'])).stem}_T{int(row['time_index'])}_C{int(row['channel'])}_P{pos}_raw_reference.png"
-        )
+        reference = best_z_reference_path_for_row(row)
 
         for view, path, label in (
             (self.fused_view, fused_preview, "fused image"),
-            (self.best_single_view, reference, "raw/best single z reference"),
+            (self.best_single_view, reference, "best single z reference"),
             (self.z_map_view, z_map, "z-map"),
             (self.confidence_view, confidence, "confidence map"),
         ):
@@ -267,7 +307,7 @@ class MainWindow(QMainWindow):
 
     def _show_error(self, message: str) -> None:
         self.progress.setVisible(False)
-        QMessageBox.critical(self, "Chip Focus Fusion QC", message)
+        QMessageBox.critical(self, WINDOW_TITLE, message)
         self.status_label.setText(message)
 
 

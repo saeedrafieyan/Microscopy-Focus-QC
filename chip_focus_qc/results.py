@@ -39,6 +39,16 @@ def fused_preview_path_for_row(row: pd.Series) -> Path:
     return output_root / "previews" / f"{fused_path.stem}.png"
 
 
+def best_z_reference_path_for_row(row: pd.Series) -> Path:
+    """Best-z reference preview path, from the CSV column when present."""
+
+    if "best_z_reference_path" in row and not pd.isna(row["best_z_reference_path"]):
+        return Path(str(row["best_z_reference_path"]))
+    fused_path = Path(str(row["fused_image_path"]))
+    output_root = fused_path.parent.parent
+    return output_root / "best_z_references" / f"{fused_path.stem}_best_z_reference.png"
+
+
 def z_map_png_path_for_row(row: pd.Series) -> Path:
     return Path(str(row["z_map_path"])).with_suffix(".png")
 

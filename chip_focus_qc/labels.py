@@ -214,6 +214,32 @@ class LabelStore:
                 )
                 """
             )
+            # Phase 1.6 traceability columns. Added via migration so existing
+            # databases keep working without a manual rebuild.
+            self._add_missing_columns(
+                conn,
+                "fused_outputs",
+                {
+                    "software_version": "TEXT",
+                    "requested_algorithm": "TEXT",
+                    "selected_algorithm": "TEXT",
+                    "selected_algorithm_status": "TEXT",
+                    "algorithm_fallback_reason": "TEXT",
+                    "fusion_mode": "TEXT",
+                    "auto_qc_status": "TEXT",
+                    "auto_qc_reasons": "TEXT",
+                    "focus_improvement_over_best_z": "REAL",
+                },
+            )
+
+    @staticmethod
+    def _add_missing_columns(
+        conn: sqlite3.Connection, table: str, columns: dict[str, str]
+    ) -> None:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, col_type in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS region_annotations (
@@ -390,8 +416,12 @@ class LabelStore:
                         mean_fusion_confidence, unresolved_patch_fraction,
                         selected_z_min, selected_z_max, selected_z_mean, selected_z_std,
                         fused_image_path, z_map_path, confidence_map_path, warning_flags,
-                        created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at,
+                        software_version, requested_algorithm, selected_algorithm,
+                        selected_algorithm_status, algorithm_fallback_reason, fusion_mode,
+                        auto_qc_status, auto_qc_reasons, focus_improvement_over_best_z
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                              ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         run_id,
@@ -413,6 +443,18 @@ class LabelStore:
                         str(row["confidence_map_path"]),
                         str(row["warning_flags"] or ""),
                         timestamp,
+                        str(row.get("software_version", "")),
+                        str(row.get("requested_algorithm", "")),
+                        str(row.get("selected_algorithm", "")),
+                        str(row.get("selected_algorithm_status", "")),
+                        str(row.get("algorithm_fallback_reason", "")),
+                        str(row.get("fusion_mode", "")),
+                        str(row.get("auto_qc_status", "")),
+                        str(row.get("auto_qc_reasons", "")),
+                        float(row["focus_improvement_over_best_z"])
+                        if "focus_improvement_over_best_z" in row
+                        and not pd.isna(row["focus_improvement_over_best_z"])
+                        else None,
                     ),
                 )
             return run_id

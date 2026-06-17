@@ -35,6 +35,35 @@ class FocusQCConfig:
     registration_method: str = "none"
     min_fusion_confidence: float = 0.25
     max_unresolved_patch_fraction: float = 0.35
+    # --- Phase 1.7: preprocessing (applied to the scoring stack only) ---
+    preprocess_enabled: bool = True
+    background_correction: bool = True
+    background_grid: int = 24  # coarse grid cells per axis for illumination estimate
+    denoise_for_scoring: bool = False
+    denoise_strength: float = 0.0  # 0..1; gaussian-ish blur on the scoring stack only
+    # --- Phase 1.7: region-aware masks ---
+    hardware_edge_percentile: float = 97.0  # gradient percentile flagged as device/border
+    cell_texture_low_percentile: float = 55.0
+    cell_texture_high_percentile: float = 97.0
+    # --- Phase 1.7: confidence/artifact-aware blending ---
+    confidence_weighted_blending: bool = True
+    artifact_aware_blending: bool = True
+    # --- Phase 1.7: z-map smoothing ---
+    z_smoothing_method: str = "confidence_aware"  # none|mean|median|confidence_aware
+    # --- Phase 1.7: recommended-output logic ---
+    recommend_min_roi_improvement: float = 0.02
+    recommend_max_artifact_risk: float = 0.45
+    # auto_qc calibration thresholds (transparent and configurable)
+    high_confidence_threshold: float = 0.5
+    high_confidence_area_warn: float = 0.5
+    block_artifact_warn: float = 0.35
+    z_map_noise_warn: float = 0.65
+    saturation_warn: float = 0.15
+    low_signal_warn: float = 0.65
+    low_signal_fail: float = 0.85
+    unresolved_patch_fraction_fail: float = 0.75
+    focus_improvement_warn: float = 0.0
+    focus_improvement_fail: float = -0.05
     output_dtype: str = "uint16"
     save_tiff: bool = True
     save_png_preview: bool = True

@@ -65,3 +65,84 @@ def edge_density(image: np.ndarray) -> float:
     grad = np.sqrt(gx * gx + gy * gy)
     threshold = np.percentile(grad, 90.0)
     return float(np.mean(grad > threshold))
+
+
+# --- Comparison metrics: fused image vs best single z-plane ------------------
+
+
+def focus_energy_map(image: np.ndarray) -> np.ndarray:
+    """Tenengrad-style gradient energy map (higher = sharper)."""
+
+    arr = np.asarray(image, dtype=np.float32)
+    gy, gx = np.gradient(arr)
+    return (gx * gx + gy * gy).astype(np.float32)
+
+
+def tenengrad_focus(image: np.ndarray) -> float:
+    """Scalar focus score (mean gradient energy) for a 2D image."""
+
+    return float(np.mean(focus_energy_map(image)))
+
+
+def _center_edge_masks(shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Return boolean (center, edge) masks. Center = inner 50% box."""
+
+    h, w = shape
+    cy0, cy1 = h // 4, h - h // 4
+    cx0, cx1 = w // 4, w - w // 4
+    center = np.zeros(shape, dtype=bool)
+    center[max(cy0, 0):max(cy1, cy0 + 1), max(cx0, 0):max(cx1, cx0 + 1)] = True
+    return center, ~center
+
+
+def regional_focus_scores(image: np.ndarray) -> dict[str, float]:
+    """Focus score over the whole image and over center/edge regions."""
+
+    energy = focus_energy_map(image)
+    if energy.ndim != 2:
+        return {"overall": 0.0, "central": 0.0, "edge": 0.0}
+    center_mask, edge_mask = _center_edge_masks(energy.shape)
+    return {
+        "overall": float(np.mean(energy)),
+        "central": float(np.mean(energy[center_mask])) if center_mask.any() else 0.0,
+        "edge": float(np.mean(energy[edge_mask])) if edge_mask.any() else 0.0,
+    }
+
+
+def _relative_improvement(fused: float, baseline: float) -> float:
+    return float((fused - baseline) / (abs(baseline) + 1e-8))
+
+
+def focus_improvement_over_best_z(fused_image: np.ndarray, best_z_image: np.ndarray) -> dict[str, float]:
+    """Relative focus improvement of the fused image over the best single z-plane.
+
+    Positive values mean the fused image is sharper than the best single plane.
+    """
+
+    fused = regional_focus_scores(fused_image)
+    base = regional_focus_scores(best_z_image)
+    return {
+        "overall": _relative_improvement(fused["overall"], base["overall"]),
+        "central": _relative_improvement(fused["central"], base["central"]),
+        "edge": _relative_improvement(fused["edge"], base["edge"]),
+    }
+
+
+def high_confidence_area_fraction(confidence_map: np.ndarray, threshold: float) -> float:
+    arr = np.asarray(confidence_map, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    return float(np.mean(arr >= threshold))
+
+
+def unresolved_area_fraction(confidence_map: np.ndarray, min_confidence: float) -> float:
+    arr = np.asarray(confidence_map, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    return float(np.mean(arr < min_confidence))
+
+
+def z_map_noise_score(z_map: np.ndarray) -> float:
+    """Return 0 for smooth z-maps and values toward 1 for noisy/speckled maps."""
+
+    return float(1.0 - z_map_smoothness(z_map))
