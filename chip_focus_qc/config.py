@@ -53,6 +53,20 @@ class FocusQCConfig:
     # --- Phase 1.7: recommended-output logic ---
     recommend_min_roi_improvement: float = 0.02
     recommend_max_artifact_risk: float = 0.45
+    # --- Phase 1.8: do-no-harm confidence gate ---
+    # The fused image is built on top of best-z; fused content is only kept where
+    # it is BOTH clearly sharper and confident, so output is never worse than best-z.
+    do_no_harm_gate: bool = True
+    gate_min_confidence: float = 0.30
+    gate_sharpness_margin: float = 0.05
+    gate_smooth_radius: int = 8
+    save_ungated_candidate: bool = False
+    # --- Phase 1.8: optional conservative post-processing (derived output only) ---
+    enable_postprocessing: bool = False
+    postprocess_method: str = "none"  # none|classical|n2v_plugin|care_plugin|deconvolution_plugin
+    postprocess_unsharp_amount: float = 0.4
+    postprocess_denoise_strength: float = 0.3
+    postprocess_clahe_for_preview: bool = False
     # auto_qc calibration thresholds (transparent and configurable)
     high_confidence_threshold: float = 0.5
     high_confidence_area_warn: float = 0.5

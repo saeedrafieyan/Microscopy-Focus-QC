@@ -66,6 +66,15 @@ def _add_fusion_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dtype", choices=("uint8", "uint16", "float32"))
     parser.add_argument("--save-tiff", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--save-png-preview", action=argparse.BooleanOptionalAction, default=None)
+    # Phase 1.8: gate transparency + optional post-processing
+    parser.add_argument("--disable-do-no-harm-gate", action="store_true", default=None,
+                        help="Save the ungated fusion candidate as the primary fused image (for validation).")
+    parser.add_argument("--save-ungated-candidate", action="store_true", default=None,
+                        help="Always save the ungated fusion candidate, even when the gate is enabled.")
+    parser.add_argument("--enable-postprocessing", action="store_true", default=None,
+                        help="Run conservative post-processing after the gated recommendation.")
+    parser.add_argument("--postprocess-method",
+                        choices=("none", "classical", "n2v_plugin", "care_plugin", "deconvolution_plugin"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -126,6 +135,10 @@ def _config_from_args(args: argparse.Namespace) -> FocusQCConfig:
         "output_dtype": getattr(args, "output_dtype", None),
         "save_tiff": getattr(args, "save_tiff", None),
         "save_png_preview": getattr(args, "save_png_preview", None),
+        "do_no_harm_gate": False if getattr(args, "disable_do_no_harm_gate", None) else None,
+        "save_ungated_candidate": True if getattr(args, "save_ungated_candidate", None) else None,
+        "enable_postprocessing": True if getattr(args, "enable_postprocessing", None) else None,
+        "postprocess_method": getattr(args, "postprocess_method", None),
         "min_center_focus_score": getattr(args, "min_center_focus_score", None),
         "max_defocused_area_fraction": getattr(args, "max_defocused_area_fraction", None),
         "min_z_consistency_score": getattr(args, "min_z_consistency_score", None),

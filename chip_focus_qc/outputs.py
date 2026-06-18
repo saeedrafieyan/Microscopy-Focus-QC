@@ -10,6 +10,10 @@ OUTPUT_SUBFOLDERS = [
     "confidence_maps",
     "region_masks",
     "best_z_references",
+    "fusion_candidates_ungated",
+    "postprocessed_images",
+    "replacement_masks",
+    "improvement_heatmaps",
     "focus_scores",
     "algorithm_comparisons",
     "previews",
@@ -35,6 +39,10 @@ class OutputLayout:
     confidence_maps: Path
     region_masks: Path
     best_z_references: Path
+    fusion_candidates_ungated: Path
+    postprocessed_images: Path
+    replacement_masks: Path
+    improvement_heatmaps: Path
     focus_scores: Path
     algorithm_comparisons: Path
     previews: Path

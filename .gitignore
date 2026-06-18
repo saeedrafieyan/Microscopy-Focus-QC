@@ -34,7 +34,10 @@ Thumbs.db
 *.nd2
 *.tif
 *.tiff
+*.docx
 pictures/
+newpics/
+newpics_subset/
 
 # Generated outputs
 outputs/

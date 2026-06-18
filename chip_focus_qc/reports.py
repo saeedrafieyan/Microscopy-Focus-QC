@@ -116,17 +116,24 @@ def _series_card(row: pd.Series, report_dir: Path) -> str:
     thumbs = []
     image_panels = [
         ("best-z reference", _g(row, "best_z_reference_path", None)),
-        ("fused image", _g(row, "fused_image_path", None)),
+        ("ungated fusion candidate", _g(row, "ungated_fusion_candidate_path", None)),
+        ("gated recommended output", _g(row, "fused_image_path", None)),
+        ("postprocessed", _g(row, "postprocessed_image_path", None)),
+        ("replacement mask (white=fused)", _g(row, "replacement_mask_path", None)),
+        ("improvement vs best-z", _g(row, "improvement_heatmap_path", None)),
         ("z-map", _g(row, "z_map_path", None)),
         ("confidence map", _g(row, "confidence_map_path", None)),
     ]
     for name, raw in image_panels:
-        if name == "fused image" and raw:
-            raw = str(report_dir.parent / "previews" / f"{Path(str(raw)).stem}.png")
-        if name in ("z-map", "confidence map") and raw:
+        if not raw or str(raw) in ("", "nan"):
+            continue
+        # Prefer PNG previews for arrays/TIFFs stored alongside.
+        if name in ("gated recommended output", "ungated fusion candidate", "postprocessed"):
+            raw = str(Path(str(raw)).with_suffix(".png"))
+        if name in ("z-map", "confidence map", "improvement vs best-z"):
             raw = str(Path(str(raw)).with_suffix(".png"))
         rel = _rel(raw, report_dir)
-        if rel:
+        if rel and (report_dir / rel).exists():
             thumbs.append(f'<div class="thumb"><img src="{html.escape(rel)}" alt="{name}">{name}</div>')
     # Region masks.
     for mask_name in ("biological_roi_mask", "cell_texture_mask", "hardware_edge_mask", "artifact_mask"):
@@ -159,6 +166,17 @@ def _series_card(row: pd.Series, report_dir: Path) -> str:
         ("Mean confidence / high-conf area", f"{_fnum(_g(row, 'mean_fusion_confidence'))} / {_fnum(_g(row, 'high_confidence_area_fraction'))}"),
         ("Z-map noise before / after", f"{_fnum(_g(row, 'z_map_noise_before'))} / {_fnum(_g(row, 'z_map_noise_after'))}"),
         ("Artifact risk", _fnum(_g(row, "artifact_risk"))),
+        ("Ungated fusion improved over best-z?",
+         f"<b>{html.escape(benefit)}</b> (ROI {_fnum(_g(row, 'biological_roi_focus_improvement'))})"),
+        ("Do-no-harm gate used", html.escape(str(_g(row, "do_no_harm_gate_used")))),
+        ("Gate kept fused (fraction / patches accepted/rejected)",
+         f"{_fnum(_g(row, 'fused_region_fraction'))} / "
+         f"{_g(row, 'accepted_patch_count')}/{_g(row, 'rejected_patch_count')}"),
+        ("Mean accepted vs rejected improvement",
+         f"{_fnum(_g(row, 'mean_accepted_region_improvement'))} vs {_fnum(_g(row, 'mean_rejected_region_improvement'))}"),
+        ("Gate rejection reasons", html.escape(str(_g(row, "gate_rejection_reason_summary")))),
+        ("Post-processing", f"{_g(row, 'postprocessing_used')} ({_g(row, 'postprocessing_method')}) "
+                            f"&mdash; derived preview/segmentation image, not quantitative"),
         ("Blending conf / artifact weighting", f"{_g(row, 'confidence_weighting_used')} / {_g(row, 'artifact_weighting_used')}"),
         ("Warnings (informational)", html.escape(warnings) if warnings else "&ndash;"),
     ]
