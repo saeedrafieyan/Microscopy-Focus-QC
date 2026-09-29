@@ -6,9 +6,11 @@ QT_BACKEND = os.environ.get("CHIP_FOCUS_QC_QT_API", "pyside6").lower()
 
 if QT_BACKEND == "pyqt6":
     from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal as Signal
-    from PyQt6.QtGui import QPixmap
+    from PyQt6.QtGui import QColor, QFont, QPixmap
     from PyQt6.QtWidgets import (
+        QAbstractItemView,
         QApplication,
+        QButtonGroup,
         QCheckBox,
         QComboBox,
         QDialog,
@@ -32,6 +34,7 @@ if QT_BACKEND == "pyqt6":
         QProgressBar,
         QPushButton,
         QScrollArea,
+        QSizePolicy,
         QSpinBox,
         QSplitter,
         QTabWidget,
@@ -44,9 +47,11 @@ if QT_BACKEND == "pyqt6":
 else:
     QT_BACKEND = "PySide6"
     from PySide6.QtCore import QObject, Qt, QThread, Signal
-    from PySide6.QtGui import QPixmap
+    from PySide6.QtGui import QColor, QFont, QPixmap
     from PySide6.QtWidgets import (
+        QAbstractItemView,
         QApplication,
+        QButtonGroup,
         QCheckBox,
         QComboBox,
         QDialog,
@@ -70,6 +75,7 @@ else:
         QProgressBar,
         QPushButton,
         QScrollArea,
+        QSizePolicy,
         QSpinBox,
         QSplitter,
         QTabWidget,

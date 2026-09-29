@@ -1,11 +1,17 @@
 """Microscopy-Focus-QC: center-weighted focus QC and all-in-focus fusion for Nikon ND2 chip microscopy."""
 
+import os as _os
+
+# PyTorch (GPU engine) and Anaconda's NumPy each ship Intel's OpenMP runtime; loading
+# both aborts the process on Windows ("OMP: Error #15"). Allow the duplicate runtime.
+_os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 #: User-facing project name. Use this in GUI text, reports, and documentation.
 #: The Python package/module path remains ``chip_focus_qc`` for backward compatibility.
 PROJECT_NAME = "Microscopy-Focus-QC"
 
 #: Software version stamped into outputs (CSV, manifest, reports) for traceability.
-__version__ = "0.1.6.dev0"
+__version__ = "0.2.0"
 
 # Imported after the constants above so submodules can do ``from chip_focus_qc
 # import PROJECT_NAME`` during package initialization without a circular import.

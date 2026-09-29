@@ -86,6 +86,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command")
 
+    focus = subparsers.add_parser(
+        "focus", help="Make all-in-focus images (simple, recommended workflow)."
+    )
+    focus.add_argument("--input", type=Path, required=True, help="ND2 file or folder of ND2 files.")
+    focus.add_argument("--output", type=Path, required=True, help="Output folder.")
+    focus.add_argument("--detail", choices=["standard", "maximum"], default="standard")
+    focus.add_argument("--device", choices=["auto", "cuda", "cpu", "numpy"], default="auto")
+    focus.add_argument("--log-level", default="INFO")
+
     fuse = subparsers.add_parser("fuse", help="Run all-in-focus z-stack fusion.")
     _add_shared_args(fuse)
     _add_fusion_args(fuse)
@@ -159,6 +168,19 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, args.log_level.upper()),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+    if args.command == "focus":
+        from chip_focus_qc.focus_images import run_focus_images
+
+        files = sorted(args.input.glob("*.nd2")) if args.input.is_dir() else [args.input]
+
+        def _progress(rows, name, i, total):
+            for row in rows:
+                field = "" if row["Field"] in ("", "-") else f" {row['Field']}"
+                print(f"[{i}/{total}] {row['File']}{field}: {row['Quality']} - {row['Note']}", flush=True)
+
+        run_focus_images(files, args.output, detail=args.detail, device=args.device, on_file_done=_progress)
+        return 0
 
     config = _config_from_args(args)
     command = args.command or config.workflow or "fuse"

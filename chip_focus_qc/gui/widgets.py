@@ -38,11 +38,20 @@ class ImageView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
 
-    def load_image(self, path: Path) -> None:
+    def load_image(self, path: Path, keep_view: bool = False) -> None:
+        """Show an image. ``keep_view`` keeps zoom/position when the new image has the
+        same size (used for before/after and channel switching)."""
+
         pixmap = QPixmap(str(path))
+        same_size = (
+            keep_view
+            and not self._pixmap_item.pixmap().isNull()
+            and self._pixmap_item.pixmap().size() == pixmap.size()
+        )
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(self._pixmap_item.boundingRect())
-        self.reset_view()
+        if not same_size:
+            self.reset_view()
 
     def clear_image(self, message: str = "No image") -> None:
         self._scene.clear()

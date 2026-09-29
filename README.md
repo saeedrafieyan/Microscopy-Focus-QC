@@ -12,6 +12,84 @@ reconstructs a single fused image with smooth overlap-add blending.
 The pipeline does not train a deep learning model. It uses interpretable focus
 metrics and preserves ND2 metadata alongside the QC outputs.
 
+## Quick start: making sharp images (for everyone)
+
+Your microscope records a **z-stack**: the same spot photographed at several focus
+depths. Myotubes are long and not perfectly flat, so no single photo has all of
+them in focus. This program looks at every pixel, finds the depth where it is
+sharpest, and builds **one image where everything is in focus**.
+
+**1. Install and start the program**
+
+Download `Microscopy-Focus-QC-<version>-Setup.exe` from the
+[Releases page](https://github.com/saeedrafieyan/Microscopy-Focus-QC/releases), run it,
+and start **Microscopy-Focus-QC** from the Start menu. No Python needed. The installed
+program runs on the CPU (about 5–10 s per image).
+
+Developers can run it from source instead (uses an NVIDIA GPU when PyTorch is installed):
+
+```
+python -m chip_focus_qc.gui
+```
+
+**2. Choose your images folder** — click **Change…** next to *Images folder* and
+pick the folder with your `.nd2` files. The program remembers it next time.
+
+**3. Tick the files** you want (or none, to be offered *all* files), keep
+*Detail* on **Standard (recommended)**, and press **Make focused images**.
+Each result appears as soon as its file is finished (usually a few seconds).
+
+**4. Look at the result.** Click a file on the left.
+- **Composite / DAPI / FITC / DIASCOPIC** switch between the colour merge and single channels.
+  In the composite, **Myosin (FITC) is green, nuclei (DAPI) are blue** and brightfield is grey.
+- **◐ Compare: best single plane** shows what the sharpest *single* photo looked like —
+  the view keeps its zoom, so you can flip back and forth on the same spot.
+- Scroll to zoom, drag to move, **⤢ Full screen** for a big view.
+- **👍 Good / 👎 Not good** (plus an optional note) records your opinion.
+
+**What the marks mean**
+
+| Mark | Meaning |
+|------|---------|
+| ✔ Good | Sharp image. Either several planes were combined, or the sample was already in focus in one plane (then that plane is used). |
+| ⚠ Check | Worth a look. Usually a large part of the sample is sharpest at the very first or last plane, so it may reach beyond the depth you imaged — use a wider z-range next time. |
+| ● Single plane | Only one plane was recorded; it is copied as-is. |
+| ✖ Could not read | The file is damaged or incomplete. |
+| greyed out | A file Nikon NIS already focused ("Focused EDF Document", "FocusedDoc"). Not processed again. |
+
+**Where the results are** — press **📂 Open results folder**. Inside `Focused images/`:
+
+| File | Use it for |
+|------|------------|
+| `<file>_<channel>.tif` | **Analysis** (Fiji/ImageJ, counting, measuring). 16-bit with the microscope's original intensity values and pixel size. |
+| `<file>_<channel>.png` | Viewing, slides, e-mail. |
+| `<file>_composite.png` | Colour merge of all channels. |
+| `summary.csv` | One line per image with the verdict and a short explanation (opens in Excel). |
+| `feedback.csv` | Your 👍/👎 ratings. |
+| `_details/` | The "best single plane" images and depth maps used for comparison. You can ignore this folder. |
+
+**Command line (optional)**
+
+```
+python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
+```
+
+Add `--detail maximum` for finer structures, `--device cpu` to avoid the graphics card.
+
+**How good is it?** On the Nikon EDF documents in `newpics/`
+(`scripts/compare_with_nikon.py`), our images reach on average **0.94 of the Nikon
+EDF sharpness in the tissue** (Myosin 10×: 0.99, 20×: 0.92), versus 0.77 for the
+best single plane. The whole 41-file `newpics` set takes about a minute of compute on
+the GPU. **Known limitation:** in brightfield stacks that span a very large depth
+(e.g. 21 planes × 15 µm), ripple-like patterns from far-out-of-focus planes can be
+picked up as "sharp"; use *Compare* to check such images.
+
+**Advanced…** (top right) opens the older, detailed fusion-QC window with all
+diagnostics and parameters. Everything below this section describes that
+advanced workflow.
+
+---
+
 ### Algorithm honesty and current limitations
 
 Fusion algorithms expose explicit status metadata (`stable`, `experimental`,
@@ -32,10 +110,10 @@ method and records `algorithm_fallback_reason`. Quality mode requests `pyramid`
 and, because it is a placeholder, falls back to stronger `patch` settings while
 recording `quality_mode_fallback_to_patch`.
 
-**GPU:** a CUDA device is *detected and logged* for future use, but **no fusion
-algorithm currently runs on a GPU**. All algorithms execute on the CPU
-(`numpy_cpu` backend). `--device cuda` does not accelerate processing; `--require-gpu`
-fails fast rather than implying acceleration.
+**GPU:** the default *Make focused images* engine (`core/depth_edf.py`, `focus`
+command) runs on a CUDA GPU through PyTorch when available (limited to ~70% of GPU
+memory), otherwise on the CPU (PyTorch, ~70% of cores; SciPy as last fallback).
+The advanced `fuse` algorithms below still run on the CPU only (`numpy_cpu`).
 
 ### Phase 1.7 validation status
 

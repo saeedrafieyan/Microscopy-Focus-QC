@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
@@ -66,6 +67,133 @@ def _compute_plane(array: Any) -> np.ndarray:
     if hasattr(array, "compute"):
         array = array.compute()
     return np.squeeze(np.asarray(array))
+
+
+#: Nikon NIS already-focused outputs: "... - Focused EDF Document", "... - FocusedDoc",
+#: "... focused". The look-behind keeps words like "unfocused" from matching.
+_ALREADY_FOCUSED_RE = re.compile(r"(?<![a-z])focused", re.IGNORECASE)
+
+
+def is_already_focused(path: Path) -> bool:
+    """True for Nikon NIS 'Focused EDF Document' / 'FocusedDoc' outputs (already fused)."""
+
+    return bool(_ALREADY_FOCUSED_RE.search(Path(path).name))
+
+
+@dataclass(slots=True)
+class ND2Field:
+    """One field of view (time point / position) with all its channels.
+
+    ``load_channel(c)`` returns a float32 [Z, Y, X] stack; it is only valid while
+    the generator that produced this field has not advanced.
+    """
+
+    file_path: Path
+    time_index: int
+    position_index: int | None
+    extra_indices: dict[str, int]
+    channel_names: list[str]
+    num_z: int
+    pixel_size_um: float | None
+    source_dtype: str
+    multi_time: bool
+    multi_position: bool
+    num_times: int = 1
+    num_positions: int = 1
+    _loader: Any = None
+
+    def load_channel(self, c: int) -> np.ndarray:
+        return self._loader(c)
+
+    @property
+    def base_name(self) -> str:
+        parts = [self.file_path.stem.strip()]
+        # 1-based, spelled out: users read "Pos2" as "the second position".
+        if self.multi_time:
+            parts.append(f"Time{self.time_index + 1}")
+        if self.multi_position:
+            parts.append(f"Pos{(self.position_index or 0) + 1}")
+        for k, v in sorted(self.extra_indices.items()):
+            parts.append(f"{k}{v}")
+        return "_".join(parts)
+
+
+def _channel_names(nd2_file: Any, count: int) -> list[str]:
+    names: list[str] = []
+    try:
+        for ch in nd2_file.metadata.channels or []:
+            names.append(str(ch.channel.name).strip() or f"C{len(names)}")
+    except Exception:
+        names = []
+    if len(names) != count:
+        names = [f"C{i}" for i in range(count)]
+    # Keep names unique so output files never collide.
+    seen: dict[str, int] = {}
+    unique = []
+    for n in names:
+        seen[n] = seen.get(n, 0) + 1
+        unique.append(n if seen[n] == 1 else f"{n}{seen[n]}")
+    return unique
+
+
+def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
+    """Yield every field of view in an ND2 file with channels grouped together."""
+
+    import nd2
+
+    with nd2.ND2File(file_path) as nd2_file:
+        sizes = dict(nd2_file.sizes)
+        axes = list(sizes.keys())
+        data = _as_lazy_array(nd2_file)
+        n_c = sizes.get("C", 1)
+        names = _channel_names(nd2_file, n_c)
+        try:
+            pixel = float(nd2_file.voxel_size().x) or None
+        except Exception:
+            pixel = None
+        pos_axis = next((axis for axis in POSITION_AXES if axis in sizes), None)
+        extra_axes = [a for a in axes if a not in NON_PLANE_AXES and a not in ("Y", "X", "S")]
+        n_z = sizes.get("Z", 1)
+
+        for t in range(sizes.get("T", 1)):
+            for p in range(sizes.get(pos_axis, 1) if pos_axis else 1):
+                for extra_values in product(*[range(sizes[a]) for a in extra_axes]):
+                    extra = dict(zip(extra_axes, extra_values))
+
+                    def _load(c: int, t=t, p=p, extra=extra) -> np.ndarray:
+                        planes = []
+                        for z in range(n_z):
+                            selector: list[Any] = []
+                            for axis in axes:
+                                if axis == "T":
+                                    selector.append(t)
+                                elif axis == "C":
+                                    selector.append(c)
+                                elif axis == "Z":
+                                    selector.append(z)
+                                elif axis == pos_axis:
+                                    selector.append(p)
+                                elif axis in extra:
+                                    selector.append(extra[axis])
+                                elif axis in ("Y", "X", "S"):
+                                    selector.append(slice(None))
+                                else:
+                                    selector.append(0)
+                            plane = _compute_plane(data[tuple(selector)])
+                            while plane.ndim > 2:  # RGB 'S' axis -> luminance
+                                plane = plane.mean(axis=-1 if plane.shape[-1] <= 4 else 0)
+                            planes.append(plane.astype(np.float32, copy=False))
+                        return np.stack(planes, axis=0)
+
+                    yield ND2Field(
+                        file_path=Path(file_path), time_index=t,
+                        position_index=p if pos_axis else None, extra_indices=extra,
+                        channel_names=names, num_z=n_z, pixel_size_um=pixel,
+                        source_dtype=str(nd2_file.dtype), multi_time=sizes.get("T", 1) > 1,
+                        multi_position=bool(pos_axis) and sizes.get(pos_axis, 1) > 1,
+                        num_times=sizes.get("T", 1), num_positions=sizes.get(pos_axis, 1) if pos_axis else 1,
+                        _loader=_load,
+                    )
 
 
 def iter_nd2_plane_series(
