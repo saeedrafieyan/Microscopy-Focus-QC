@@ -380,6 +380,112 @@ def fuse_stack(
     )
 
 
+def partition_window(patch_size: int, overlap: int) -> np.ndarray:
+    """Trapezoidal partition-of-unity window: flat (=1) interior, linear ramp over
+    ``overlap`` pixels at each edge. With stride = patch_size - overlap, interior
+    pixels receive weight from exactly one patch (hard, no cross-z averaging) and
+    only the overlap bands feather between neighbouring patches (seam-aware)."""
+
+    if patch_size <= 0:
+        raise ValueError("patch_size must be positive")
+    r = int(max(0, min(overlap, patch_size // 2)))
+    w = np.ones(patch_size, dtype=np.float32)
+    if r > 0:
+        ramp = (np.arange(1, r + 1, dtype=np.float32)) / (r + 1)
+        w[:r] = ramp
+        w[-r:] = ramp[::-1]
+    return np.maximum(np.outer(w, w).astype(np.float32), 1e-4)
+
+
+def hard_patch_best_plane_fusion(
+    stack: np.ndarray,
+    config: FocusQCConfig,
+    scoring_stack: np.ndarray | None = None,
+    artifact_mask: np.ndarray | None = None,
+) -> FusionResult:
+    """Hard local best-plane fusion: copy the selected z-plane into each patch
+    interior (no averaging across z), feathering only at patch borders. Designed to
+    preserve sharp nuclei/fluorescence structures that overlap-add softens.
+
+    Confidence is used only to decide whether a patch is *trusted*: an untrusted
+    patch (confidence below ``min_fusion_confidence``) falls back to the global
+    best z-plane rather than averaging multiple planes.
+    """
+
+    raw_stack = np.asarray(stack, dtype=np.float32)
+    if raw_stack.ndim != 3:
+        raise ValueError("stack must have shape [Z, Y, X]")
+    if config.registration_enabled:
+        raw_stack = register_stack_xy(raw_stack, config.registration_method)
+    normalized_stack = robust_normalize_stack(raw_stack)
+    score_stack = (
+        np.asarray(scoring_stack, dtype=np.float32) if scoring_stack is not None else normalized_stack
+    )
+    _, height, width = normalized_stack.shape
+    grid = overlapping_patch_grid(height, width, config.patch_size, config.patch_stride)
+    patch_scores = compute_patch_focus_scores(score_stack, grid, config)
+    selected_z_raw, patch_confidence = select_z_and_confidence(patch_scores)
+    smoothness_before = z_map_smoothness(selected_z_raw)
+    method = config.z_smoothing_method if config.z_smoothing_enabled else "none"
+    selected_z = smooth_selected_z_map(
+        selected_z_raw, method=method, strength=config.z_smoothing_strength, confidence=patch_confidence
+    )
+    smoothness_after = z_map_smoothness(selected_z)
+
+    # Global best plane for low-confidence (untrusted) patches.
+    global_best = int(np.argmax(patch_scores.mean(axis=(1, 2))))
+
+    overlap = max(0, grid.patch_size - config.patch_stride)
+    window = partition_window(grid.patch_size, overlap)
+    fused_sum = np.zeros((height, width), dtype=np.float32)
+    weight_sum = np.zeros((height, width), dtype=np.float32)
+    z_sum = np.zeros((height, width), dtype=np.float32)
+    confidence_sum = np.zeros((height, width), dtype=np.float32)
+
+    for row_idx, y0 in enumerate(grid.y_positions):
+        for col_idx, x0 in enumerate(grid.x_positions):
+            conf = float(patch_confidence[row_idx, col_idx])
+            z = int(selected_z[row_idx, col_idx])
+            if conf < config.min_fusion_confidence:
+                z = global_best  # trust gate: use global best plane, never average
+            ys = slice(y0, y0 + grid.patch_size)
+            xs = slice(x0, x0 + grid.patch_size)
+            fused_sum[ys, xs] += normalized_stack[z, ys, xs] * window
+            weight_sum[ys, xs] += window
+            z_sum[ys, xs] += float(z) * window
+            confidence_sum[ys, xs] += conf * window
+
+    fused = fused_sum / np.maximum(weight_sum, EPS)
+    z_full = z_sum / np.maximum(weight_sum, EPS)
+    confidence_full = confidence_sum / np.maximum(weight_sum, EPS)
+    unresolved = float(np.mean(patch_confidence < config.min_fusion_confidence))
+    warnings: list[str] = []
+    if unresolved > config.max_unresolved_patch_fraction:
+        warnings.append("high_unresolved_patch_fraction")
+
+    return FusionResult(
+        fused_image=fused.astype(np.float32),
+        selected_z_map=selected_z,
+        selected_z_fullres=z_full.astype(np.float32),
+        confidence_map=confidence_full.astype(np.float32),
+        patch_confidence=patch_confidence,
+        patch_focus_scores=patch_scores,
+        patch_grid=grid,
+        mean_fusion_confidence=float(np.mean(patch_confidence)),
+        median_fusion_confidence=float(np.median(patch_confidence)),
+        unresolved_patch_fraction=unresolved,
+        z_map_smoothness=smoothness_after,
+        block_artifact_score=block_artifact_score(fused, grid.patch_size, config.patch_stride),
+        warning_flags=warnings,
+        z_map_noise_before=float(1.0 - smoothness_before),
+        z_map_noise_after=float(1.0 - smoothness_after),
+        z_map_smoothness_before=float(smoothness_before),
+        z_map_smoothness_after=float(smoothness_after),
+        confidence_weighting_used=False,
+        artifact_weighting_used=False,
+    )
+
+
 def convert_output_dtype(image: np.ndarray, dtype_name: str) -> np.ndarray:
     """Convert normalized float image to requested output dtype."""
 

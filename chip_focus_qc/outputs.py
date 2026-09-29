@@ -60,7 +60,7 @@ class OutputLayout:
 
 
 def ensure_output_layout(output_dir: Path) -> OutputLayout:
-    """Create and return the standard output folder layout."""
+    """Create and return the standard (legacy QC) output folder layout."""
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -68,3 +68,43 @@ def ensure_output_layout(output_dir: Path) -> OutputLayout:
     for path in paths.values():
         path.mkdir(parents=True, exist_ok=True)
     return OutputLayout(root=output_dir, **paths)
+
+
+# --- Phase 1.10: per-series fusion layout (one folder per image, no sprawl) ---
+
+FUSION_TOP_FOLDERS = ["series", "reports", "focus_scores", "metadata", "labels", "logs"]
+
+
+@dataclass(frozen=True, slots=True)
+class FusionLayout:
+    """Compact fusion output layout: a folder per series + a few top-level dirs.
+
+    Everything for one image lives in ``series/<series_id>/`` (fused/best-z/ungated/
+    post-processed previews, contact sheet, a single ``arrays.npz`` with all raw
+    maps/masks, and ``metadata.json``). Only ``fusion_scores.csv``, ``reports/``,
+    ``labels/`` and ``logs/`` live at the top level.
+    """
+
+    root: Path
+    series: Path
+    reports: Path
+    focus_scores: Path
+    metadata: Path
+    labels: Path
+    logs: Path
+
+    def series_dir(self, label: str) -> Path:
+        d = self.series / label
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
+def ensure_fusion_layout(output_dir: Path) -> FusionLayout:
+    """Create and return the per-series fusion output layout."""
+
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    paths = {name: root / name for name in FUSION_TOP_FOLDERS}
+    for path in paths.values():
+        path.mkdir(parents=True, exist_ok=True)
+    return FusionLayout(root=root, **paths)

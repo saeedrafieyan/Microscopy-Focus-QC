@@ -9,6 +9,7 @@ from chip_focus_qc.core.fusion_algorithms import ResolvedAlgorithm, resolve_algo
 from chip_focus_qc.core.metrics import (
     edge_density,
     focus_energy_map,
+    is_fluorescence_like,
     low_signal_score,
     saturation_fraction,
     texture_density,
@@ -130,7 +131,10 @@ def auto_configure_stack(stack: np.ndarray, base_config: FocusQCConfig) -> AutoF
     saturation = saturation_fraction(stack)
     low_signal = low_signal_score(stack)
     separability = _focus_separability(stack)
+    fluorescence_like = bool(z > 1 and is_fluorescence_like(stack))
     warnings: list[str] = []
+    if fluorescence_like:
+        warnings.append("fluorescence_like")
 
     requested_mode = base_config.mode
     mode = _resolve_mode(requested_mode)
@@ -139,6 +143,9 @@ def auto_configure_stack(stack: np.ndarray, base_config: FocusQCConfig) -> AutoF
     # --- patch geometry ---
     if base_config.auto_parameters:
         patch_size = max(32, min(int(_base_patch_size(height, width, texture) * profile.patch_scale), min(height, width)))
+        if fluorescence_like and requested_mode == "auto":
+            # Smaller patches preserve sharp local nuclei for hard best-plane fusion.
+            patch_size = max(48, int(patch_size * 0.6))
         patch_stride = max(8, int(patch_size * profile.stride_fraction))
     else:
         patch_size = min(base_config.patch_size, height, width)
@@ -247,6 +254,10 @@ def auto_configure_stack(stack: np.ndarray, base_config: FocusQCConfig) -> AutoF
     elif z == 1:
         requested_algorithm = "best_z"
     else:
+        # Phase 1.9 validation: on fluorescence (DAPI/Myosin) stacks, overlap-add
+        # with corrected scoring beats both best-z and hard_patch_best_plane in the
+        # nuclear region, so auto keeps the profile method (patch overlap-add) and
+        # only adapts patch size for fluorescence (see patch-geometry above).
         requested_algorithm = profile.algorithm
     resolved: ResolvedAlgorithm = resolve_algorithm(requested_algorithm)
 

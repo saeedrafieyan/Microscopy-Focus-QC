@@ -48,3 +48,6 @@ outputs*/
 # Local databases and archives from review runs
 *.sqlite
 *.7z
+
+# Local pytest temp
+.pytmp/

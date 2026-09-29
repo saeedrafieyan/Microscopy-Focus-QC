@@ -111,7 +111,6 @@ def _series_card(row: pd.Series, report_dir: Path) -> str:
     rec_reason = str(_g(row, "recommended_output_reason", ""))
     benefit = str(_g(row, "fusion_benefit_status", "n/a"))
     label = str(_g(row, "series_id", _g(row, "file_name")))
-    root = Path(str(_g(row, "z_map_path", report_dir))).parent.parent
 
     thumbs = []
     image_panels = [
@@ -123,25 +122,16 @@ def _series_card(row: pd.Series, report_dir: Path) -> str:
         ("improvement vs best-z", _g(row, "improvement_heatmap_path", None)),
         ("z-map", _g(row, "z_map_path", None)),
         ("confidence map", _g(row, "confidence_map_path", None)),
+        ("contact sheet", _g(row, "contact_sheet_path", None)),
     ]
     for name, raw in image_panels:
         if not raw or str(raw) in ("", "nan"):
             continue
-        # Prefer PNG previews for arrays/TIFFs stored alongside.
-        if name in ("gated recommended output", "ungated fusion candidate", "postprocessed"):
-            raw = str(Path(str(raw)).with_suffix(".png"))
-        if name in ("z-map", "confidence map", "improvement vs best-z"):
-            raw = str(Path(str(raw)).with_suffix(".png"))
+        # All previews are PNGs in the per-series folder; TIFFs have a PNG sibling.
+        raw = str(Path(str(raw)).with_suffix(".png"))
         rel = _rel(raw, report_dir)
         if rel and (report_dir / rel).exists():
             thumbs.append(f'<div class="thumb"><img src="{html.escape(rel)}" alt="{name}">{name}</div>')
-    # Region masks.
-    for mask_name in ("biological_roi_mask", "cell_texture_mask", "hardware_edge_mask", "artifact_mask"):
-        rel = _rel(str(root / "region_masks" / f"{label}_{mask_name}.png"), report_dir)
-        if rel and (report_dir / rel).exists():
-            thumbs.append(
-                f'<div class="thumb"><img src="{html.escape(rel)}" alt="{mask_name}">{mask_name}</div>'
-            )
 
     rec_cls = "pass" if rec_type == "fused_image" else "warn"
     rows = [

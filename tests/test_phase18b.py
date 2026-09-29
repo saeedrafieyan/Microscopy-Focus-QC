@@ -47,8 +47,10 @@ def test_gated_output_saved_separately_from_ungated(tmp_path):
     ungated = Path(str(row["ungated_fusion_candidate_path"]))
     assert gated.exists() and ungated.exists()
     assert gated != ungated
-    assert "fused_images" in str(gated)
-    assert "fusion_candidates_ungated" in str(ungated)
+    # Per-series layout: both live in the same series folder with distinct names.
+    assert gated.parent == ungated.parent
+    assert gated.name.startswith("fused")
+    assert ungated.name.startswith("ungated_candidate")
 
 
 def test_replacement_mask_and_improvement_heatmap_generated(tmp_path):
@@ -73,7 +75,7 @@ def test_postprocessing_saved_only_when_enabled(tmp_path):
     on = _row(tmp_path, "e_on", mode="balanced", enable_postprocessing=True, postprocess_method="classical")
     assert on["postprocessing_used"] is True
     pp = Path(str(on["postprocessed_image_path"]))
-    assert pp.exists() and "postprocessed_images" in str(pp)
+    assert pp.exists() and pp.name.startswith("postprocessed")
 
 
 def test_postprocessing_does_not_overwrite_fusion_outputs(tmp_path):

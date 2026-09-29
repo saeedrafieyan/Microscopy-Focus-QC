@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,8 +22,13 @@ from chip_focus_qc.core.postprocessing import postprocess
 from chip_focus_qc.core.metrics import (
     focus_improvement_over_best_z,
     high_confidence_area_fraction,
-    saturation_fraction,
+    is_fluorescence_like,
+    local_win_loss_fractions,
     low_signal_score,
+    nuclear_sharpness_score,
+    saturation_fraction,
+    segmentation_snr,
+    softening_score,
     unresolved_area_fraction,
 )
 from chip_focus_qc.core.preprocessing import build_scoring_stack
@@ -31,7 +37,7 @@ from chip_focus_qc.fusion import FusionResult, save_fused_image
 from chip_focus_qc.io.output_manifest import build_fusion_manifest, write_output_manifest
 from chip_focus_qc.labels import LabelStore
 from chip_focus_qc.nd2_io import PlaneSeries, iter_nd2_plane_series
-from chip_focus_qc.outputs import ensure_output_layout
+from chip_focus_qc.outputs import ensure_fusion_layout
 from chip_focus_qc.reports import write_fusion_html_report, write_fusion_qc_calibration_report
 from chip_focus_qc.visualization import (
     save_binary_mask_png,
@@ -110,6 +116,17 @@ FUSION_COLUMNS = [
     "artifact_penalized_focus_improvement",
     "central_region_focus_improvement",
     "hardware_region_focus_improvement",
+    "dapi_region_focus_improvement",
+    "nuclear_sharpness_candidate",
+    "nuclear_sharpness_best_z",
+    "softening_score",
+    "seam_artifact_score",
+    "candidate_vs_bestz_local_win_fraction",
+    "candidate_vs_bestz_local_loss_fraction",
+    "seg_snr_candidate",
+    "seg_snr_best_z",
+    "seg_snr_improvement",
+    "is_fluorescence_like",
     "benefit_signal",
     "biological_roi_fraction",
     "cell_texture_fraction",
@@ -134,6 +151,8 @@ FUSION_COLUMNS = [
     "postprocessed_image_path",
     "replacement_mask_path",
     "improvement_heatmap_path",
+    "arrays_path",
+    "series_dir",
     "metadata_path",
     "warning_flags",
 ]
@@ -151,24 +170,10 @@ def _series_stack(series: PlaneSeries) -> np.ndarray:
     return np.stack(series.planes, axis=0).astype(np.float32)
 
 
-def _write_metadata(series: PlaneSeries, metadata_dir: Path, extra: dict) -> Path:
-    path = metadata_dir / f"{series.label}_metadata.json"
+def _write_metadata(path: Path, series: PlaneSeries, extra: dict) -> Path:
     payload = {"nd2_metadata": series.metadata, "fusion_metadata": extra}
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return path
-
-
-def _save_maps(result: FusionResult, label: str, layout, config: FocusQCConfig) -> tuple[Path, Path]:
-    z_npy = layout.z_maps / f"{label}_z_map.npy"
-    confidence_npy = layout.confidence_maps / f"{label}_confidence_map.npy"
-    np.save(z_npy, result.selected_z_fullres.astype(np.float32))
-    np.save(confidence_npy, result.confidence_map.astype(np.float32))
-    z_png = layout.z_maps / f"{label}_z_map.png"
-    confidence_png = layout.confidence_maps / f"{label}_confidence_map.png"
-    max_z = max(float(np.max(result.selected_z_fullres)), 1.0)
-    save_heatmap_png(result.selected_z_fullres / max_z, z_png, title=f"{label} selected z-map")
-    save_heatmap_png(result.confidence_map, confidence_png, title=f"{label} confidence")
-    return z_npy, confidence_npy
 
 
 def analyze_fusion_series(
@@ -176,7 +181,7 @@ def analyze_fusion_series(
     config: FocusQCConfig,
     output_dir: Path,
 ) -> FusionRecord:
-    layout = ensure_output_layout(output_dir)
+    layout = ensure_fusion_layout(output_dir)
     stack = _series_stack(series)
     num_z = stack.shape[0]
     decision = auto_configure_stack(stack, config)
@@ -185,9 +190,15 @@ def analyze_fusion_series(
     # Preprocessing (scoring stack only) + region masks.
     scoring_stack, preproc = build_scoring_stack(stack, effective_config)
     masks = build_region_masks(stack, scoring_stack, effective_config)
-    # Use the hardware mask to damp device edges in the patch scoring stack.
-    hw = masks.hardware_edge.astype(np.float32)
-    scoring_for_patch = (scoring_stack * (1.0 - 0.85 * hw)[None, :, :]).astype(np.float32)
+    fluorescence_like = bool(num_z > 1 and is_fluorescence_like(stack))
+    # Hardware-edge damping suppresses chip walls in brightfield scoring, but it
+    # WRONGLY suppresses bright fluorescence nuclei (which read as strong edges) and
+    # corrupts z-selection. Skip damping for fluorescence-like stacks.
+    if fluorescence_like:
+        scoring_for_patch = scoring_stack
+    else:
+        hw = masks.hardware_edge.astype(np.float32)
+        scoring_for_patch = (scoring_stack * (1.0 - 0.85 * hw)[None, :, :]).astype(np.float32)
 
     started = time.perf_counter()
     algorithm_result = run_algorithm(
@@ -214,6 +225,17 @@ def analyze_fusion_series(
         ungated_candidate, best_z_image, confidence_map, masks, result.block_artifact_score
     )
     global_impr = focus_improvement_over_best_z(ungated_candidate, best_z_image)["overall"]
+    # Phase 1.9: sharp-structure preservation (cell/nuclear region = cell_texture mask).
+    nuc_cand = nuclear_sharpness_score(ungated_candidate, masks.cell_texture)
+    nuc_best = nuclear_sharpness_score(best_z_image, masks.cell_texture)
+    dapi_region_improvement = float((nuc_cand - nuc_best) / (nuc_best + 1e-7))
+    softening = softening_score(ungated_candidate, best_z_image, masks.cell_texture)
+    seam_artifact = float(result.block_artifact_score)
+    win_frac, loss_frac = local_win_loss_fractions(ungated_candidate, best_z_image, masks.biological_roi)
+    # Downstream proxy: foreground/background separation for segmentation (cell region).
+    seg_snr_cand = segmentation_snr(ungated_candidate, masks.cell_texture)
+    seg_snr_best = segmentation_snr(best_z_image, masks.cell_texture)
+    seg_snr_improvement = float((seg_snr_cand - seg_snr_best) / (abs(seg_snr_best) + 1e-6))
     high_conf_area = high_confidence_area_fraction(confidence_map, effective_config.high_confidence_threshold)
     unresolved_area = unresolved_area_fraction(confidence_map, effective_config.min_fusion_confidence)
     artifact_risk = float(
@@ -289,11 +311,26 @@ def analyze_fusion_series(
     elif not gate_enabled:
         rec_type = "fused_image"
         rec_reason = "do-no-harm gate disabled: ungated fusion candidate is the primary output"
-    elif benefit_status == "improved" and gate_stats["fused_region_fraction"] >= 0.05:
+    elif (
+        benefit_status == "improved"
+        and gate_stats["fused_region_fraction"] >= 0.05
+        and softening <= effective_config.recommend_max_softening
+        and seam_artifact <= effective_config.recommend_max_seam_artifact
+    ):
         rec_type = "fused_image"
         rec_reason = (
             f"fusion improved biological regions (+{benefit_signal:.3f}); gate accepted "
-            f"{gate_stats['fused_region_fraction']*100:.0f}% of the field"
+            f"{gate_stats['fused_region_fraction']*100:.0f}% of the field; "
+            f"softening {softening:.2f}, seams {seam_artifact:.2f} acceptable"
+        )
+    elif benefit_status == "improved" and (
+        softening > effective_config.recommend_max_softening
+        or seam_artifact > effective_config.recommend_max_seam_artifact
+    ):
+        rec_type = "best_z_reference"
+        rec_reason = (
+            f"ungated fusion improved ROI (+{benefit_signal:.3f}) but softening "
+            f"{softening:.2f} / seams {seam_artifact:.2f} exceed limits; best-z is safer"
         )
     elif benefit_status == "improved":
         rec_type = "best_z_reference"
@@ -305,52 +342,56 @@ def analyze_fusion_series(
         rec_type = "best_z_reference"
         rec_reason = f"fusion did not improve biological regions ({benefit_signal:+.3f}); best-z is safer"
 
-    # --- save scientific outputs (originals/intermediates are never overwritten) ---
-    fused_tiff = layout.fused_images / f"{label}_fused.tif"
-    fused_preview = layout.previews / f"{label}_fused.png"
-    save_fused_image(gated_image, fused_tiff, fused_preview, effective_config)
-    gated_path = fused_tiff if effective_config.save_tiff else fused_preview
-    z_map_path, confidence_map_path = _save_maps(result, label, layout, effective_config)
-    best_z_reference_path = layout.best_z_references / f"{label}_best_z_reference.png"
+    # --- save scientific outputs into ONE per-series folder ---
+    sd = layout.series_dir(label)
+    save_fused_image(gated_image, sd / "fused.tif", sd / "fused.png", effective_config)
+    gated_path = sd / ("fused.tif" if effective_config.save_tiff else "fused.png")
+    best_z_reference_path = sd / "best_z.png"
     save_preview_png(best_z_image, best_z_reference_path, effective_config.preview_percentiles)
+
+    # Preview PNGs (for GUI/report); raw arrays go into a single arrays.npz below.
+    z_map_path = sd / "z_map.png"
+    confidence_map_path = sd / "confidence.png"
+    max_z = max(float(np.max(result.selected_z_fullres)), 1.0)
+    save_heatmap_png(result.selected_z_fullres / max_z, z_map_path, title=f"{label} selected z-map")
+    save_heatmap_png(confidence_map, confidence_map_path, title=f"{label} confidence")
 
     ungated_path = ""
     if effective_config.save_ungated_candidate or not gate_used:
-        ung_tiff = layout.fusion_candidates_ungated / f"{label}_fusion_candidate.tif"
-        ung_png = layout.fusion_candidates_ungated / f"{label}_fusion_candidate.png"
-        save_fused_image(ungated_candidate, ung_tiff, ung_png, effective_config)
-        ungated_path = str(ung_tiff if effective_config.save_tiff else ung_png)
+        save_fused_image(ungated_candidate, sd / "ungated_candidate.tif", sd / "ungated_candidate.png", effective_config)
+        ungated_path = str(sd / ("ungated_candidate.tif" if effective_config.save_tiff else "ungated_candidate.png"))
 
-    replacement_mask_path = layout.replacement_masks / f"{label}_replacement_mask.png"
+    replacement_mask_path = sd / "replacement_mask.png"
     save_binary_mask_png(replacement_mask, replacement_mask_path)
-    np.save(layout.replacement_masks / f"{label}_replacement_mask.npy", replacement_mask.astype(np.uint8))
-
-    improvement_npy = layout.improvement_heatmaps / f"{label}_improvement_heatmap.npy"
-    improvement_png = layout.improvement_heatmaps / f"{label}_improvement_heatmap.png"
-    np.save(improvement_npy, improvement_map.astype(np.float32))
-    save_heatmap_png(np.clip(improvement_map, -1.0, 1.0) * 0.5 + 0.5, improvement_png,
+    improvement_heatmap_path = sd / "improvement.png"
+    save_heatmap_png(np.clip(improvement_map, -1.0, 1.0) * 0.5 + 0.5, improvement_heatmap_path,
                      title=f"{label} fusion-vs-best-z improvement (green>0)")
 
     # Optional conservative post-processing of the gated recommended output.
     postproc = postprocess(gated_image, effective_config)
     postprocessed_path = ""
     if postproc.image is not None:
-        pp_tiff = layout.postprocessed_images / f"{label}_postprocessed.tif"
-        pp_png = layout.postprocessed_images / f"{label}_postprocessed.png"
-        save_fused_image(postproc.image, pp_tiff, pp_png, effective_config)
-        postprocessed_path = str(pp_tiff if effective_config.save_tiff else pp_png)
+        save_fused_image(postproc.image, sd / "postprocessed.tif", sd / "postprocessed.png", effective_config)
+        postprocessed_path = str(sd / ("postprocessed.tif" if effective_config.save_tiff else "postprocessed.png"))
 
-    # Save region masks.
-    mask_paths = {}
-    for name, mask in masks.as_dict().items():
-        p = layout.region_masks / f"{label}_{name}.png"
-        save_binary_mask_png(mask, p)
-        mask_paths[name] = str(p)
+    # All raw arrays in a single bundle (replaces the scattered .npy/.npz files).
+    arrays_path = sd / "arrays.npz"
+    np.savez_compressed(
+        arrays_path,
+        selected_z_fullres=result.selected_z_fullres.astype(np.float32),
+        confidence_map=confidence_map.astype(np.float32),
+        replacement_mask=replacement_mask.astype(np.uint8),
+        improvement_map=improvement_map.astype(np.float32),
+        selected_z_map=result.selected_z_map,
+        patch_focus_scores=result.patch_focus_scores,
+        patch_confidence=result.patch_confidence,
+        biological_roi_mask=masks.biological_roi.astype(np.uint8),
+        cell_texture_mask=masks.cell_texture.astype(np.uint8),
+        hardware_edge_mask=masks.hardware_edge.astype(np.uint8),
+        artifact_mask=masks.artifact.astype(np.uint8),
+    )
 
-    # Contact sheet (fused/best-z/maps + masks).
-    contact_dir = layout.reports / "contact_sheets"
-    contact_dir.mkdir(parents=True, exist_ok=True)
-    contact_sheet_path = contact_dir / f"{label}_contact_sheet.png"
+    contact_sheet_path = sd / "contact_sheet.png"
     save_contact_sheet(
         [
             ("Best-z reference", best_z_image, "gray"),
@@ -371,20 +412,11 @@ def analyze_fusion_series(
         f"gate kept {gate_stats['fused_region_fraction']*100:.0f}%",
     )
 
-    focus_score_path = layout.focus_scores / f"{label}_patch_focus_scores.npz"
-    np.savez_compressed(
-        focus_score_path,
-        patch_focus_scores=result.patch_focus_scores,
-        selected_z_map=result.selected_z_map,
-        patch_confidence=result.patch_confidence,
-    )
-
     fractions = masks.fractions()
     fusion_meta = {
         "software_version": __version__,
         "preprocessing": preproc.as_dict(),
         "mask_fractions": fractions,
-        "mask_paths": mask_paths,
         "auto_selected_parameters": decision.auto_selected_parameters,
         "region_improvements": improvements,
         "gate": {"used": gate_used, **gate_stats},
@@ -392,27 +424,11 @@ def analyze_fusion_series(
         "recommended_output_type": rec_type,
         "recommended_output_reason": rec_reason,
         "fusion_benefit_status": benefit_status,
+        "algorithm_report": asdict(algorithm_result.report),
+        "global_focus_improvement_over_best_z": global_impr,
+        "auto_config": decision.as_dict(),
     }
-    metadata_path = _write_metadata(series, layout.metadata, fusion_meta)
-    comparison_path = layout.algorithm_comparisons / f"{label}_algorithm_report.json"
-    comparison_path.write_text(
-        json.dumps(
-            {
-                "software_version": __version__,
-                "requested_algorithm": decision.requested_algorithm,
-                "selected_algorithm": decision.selected_algorithm,
-                "selected_algorithm_status": decision.algorithm_status,
-                "algorithm_fallback_reason": decision.algorithm_fallback_reason,
-                "mode_behavior_summary": decision.mode_behavior_summary,
-                "algorithm_report": asdict(algorithm_result.report),
-                "global_focus_improvement_over_best_z": global_impr,
-                "region_improvements": improvements,
-                "auto_config": decision.as_dict(),
-            },
-            indent=2, default=str,
-        ),
-        encoding="utf-8",
-    )
+    metadata_path = _write_metadata(sd / "metadata.json", series, fusion_meta)
 
     height, width = stack.shape[1:]
     selected_range = float(np.max(result.selected_z_fullres) - np.min(result.selected_z_fullres))
@@ -505,6 +521,17 @@ def analyze_fusion_series(
         "artifact_penalized_focus_improvement": improvements["artifact_penalized_focus_improvement"],
         "central_region_focus_improvement": improvements["central_region_focus_improvement"],
         "hardware_region_focus_improvement": improvements["hardware_region_focus_improvement"],
+        "dapi_region_focus_improvement": dapi_region_improvement,
+        "nuclear_sharpness_candidate": float(nuc_cand),
+        "nuclear_sharpness_best_z": float(nuc_best),
+        "softening_score": float(softening),
+        "seam_artifact_score": seam_artifact,
+        "candidate_vs_bestz_local_win_fraction": float(win_frac),
+        "candidate_vs_bestz_local_loss_fraction": float(loss_frac),
+        "seg_snr_candidate": float(seg_snr_cand),
+        "seg_snr_best_z": float(seg_snr_best),
+        "seg_snr_improvement": seg_snr_improvement,
+        "is_fluorescence_like": fluorescence_like,
         "benefit_signal": float(benefit_signal),
         "biological_roi_fraction": fractions["biological_roi_mask"],
         "cell_texture_fraction": fractions["cell_texture_mask"],
@@ -528,37 +555,100 @@ def analyze_fusion_series(
         "gated_fused_image_path": str(gated_path),
         "postprocessed_image_path": postprocessed_path,
         "replacement_mask_path": str(replacement_mask_path),
-        "improvement_heatmap_path": str(improvement_npy),
+        "improvement_heatmap_path": str(improvement_heatmap_path),
+        "arrays_path": str(arrays_path),
+        "series_dir": str(sd),
         "metadata_path": str(metadata_path),
         "warning_flags": ";".join(dict.fromkeys(warnings)),
     }
     return FusionRecord(values=values)
 
 
-def run_fusion_pipeline(config: FocusQCConfig) -> pd.DataFrame:
-    """Run the all-in-focus fusion workflow for every ND2 series in a folder."""
+def _resolve_workers(config: FocusQCConfig) -> int:
+    """Worker count from the ~70% resource target, capped for memory safety."""
 
-    layout = ensure_output_layout(config.output)
-    nd2_files = sorted(config.input.glob("*.nd2"))
+    cpu = os.cpu_count() or 1
+    if config.max_workers in ("auto", None):
+        workers = max(1, int(cpu * float(config.target_cpu_fraction)))
+    else:
+        try:
+            workers = max(1, int(config.max_workers))
+        except (TypeError, ValueError):
+            workers = max(1, int(cpu * float(config.target_cpu_fraction)))
+    return int(min(workers, 8))  # cap: large 20x stacks are memory-heavy
+
+
+def process_one_file(file_path: Path, config: FocusQCConfig, output_dir: Path) -> tuple[str, list[dict], str]:
+    """Process every series in one ND2 file. Top-level so it is picklable for parallelism."""
+
+    rows: list[dict] = []
+    try:
+        for series in iter_nd2_plane_series(
+            file_path, channels=config.channels, time_indices=config.time_indices, positions=config.positions
+        ):
+            rows.append(analyze_fusion_series(series, config, output_dir).as_row())
+        return (file_path.name, rows, "")
+    except Exception as exc:  # corrupt/unreadable ND2 must not abort the whole run
+        LOGGER.warning("Skipping unreadable ND2 %s: %s", file_path, exc)
+        return (file_path.name, rows, f"{type(exc).__name__}: {exc}")
+
+
+def run_fusion_pipeline(
+    config: FocusQCConfig,
+    files: list[Path] | None = None,
+    on_file_done=None,
+) -> pd.DataFrame:
+    """Run all-in-focus fusion over a folder or an explicit list of ND2 files.
+
+    ``files`` lets the caller process selected files (file-based, not just whole
+    folders). ``on_file_done(rows, file_name)`` is called as each file completes so
+    the GUI can show results incrementally. Files are processed in parallel using
+    ~70% of CPU cores (capped) and fall back to sequential on any pool error.
+    """
+
+    layout = ensure_fusion_layout(config.output)
+    if files is not None:
+        nd2_files = [Path(f) for f in files]
+    else:
+        nd2_files = sorted(config.input.glob("*.nd2"))
     if not nd2_files:
-        LOGGER.warning("No ND2 files found in %s", config.input)
+        LOGGER.warning("No ND2 files found")
 
     rows: list[dict[str, object]] = []
     skipped: list[str] = []
-    for file_path in tqdm(nd2_files, desc="ND2 fusion"):
-        LOGGER.info("Fusing %s", file_path)
+    workers = _resolve_workers(config)
+    use_parallel = workers > 1 and len(nd2_files) > 1
+
+    def _record(name: str, frows: list[dict], err: str) -> None:
+        if err:
+            skipped.append(f"{name}: {err}")
+        rows.extend(frows)
+        if on_file_done is not None:
+            try:
+                on_file_done(frows, name)
+            except Exception:  # a GUI callback failure must not abort processing
+                LOGGER.exception("on_file_done callback failed for %s", name)
+
+    if use_parallel:
         try:
-            for series in iter_nd2_plane_series(
-                file_path,
-                channels=config.channels,
-                time_indices=config.time_indices,
-                positions=config.positions,
-            ):
-                record = analyze_fusion_series(series, config, config.output)
-                rows.append(record.as_row())
-        except Exception as exc:  # corrupt/unreadable ND2 should not abort the run
-            LOGGER.warning("Skipping unreadable ND2 %s: %s", file_path, exc)
-            skipped.append(f"{file_path.name}: {exc}")
+            from concurrent.futures import ProcessPoolExecutor, as_completed
+
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(process_one_file, f, config, config.output): f for f in nd2_files
+                }
+                for future in as_completed(futures):
+                    name, frows, err = future.result()
+                    _record(name, frows, err)
+        except Exception as exc:
+            LOGGER.warning("Parallel processing failed (%s); running sequentially", exc)
+            use_parallel = False
+            rows, skipped = [], []
+
+    if not use_parallel:
+        for file_path in tqdm(nd2_files, desc="ND2 fusion"):
+            name, frows, err = process_one_file(file_path, config, config.output)
+            _record(name, frows, err)
 
     table = pd.DataFrame(rows, columns=FUSION_COLUMNS)
     csv_path = layout.focus_scores / "fusion_scores.csv"

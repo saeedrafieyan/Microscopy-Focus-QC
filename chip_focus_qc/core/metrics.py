@@ -146,3 +146,81 @@ def z_map_noise_score(z_map: np.ndarray) -> float:
     """Return 0 for smooth z-maps and values toward 1 for noisy/speckled maps."""
 
     return float(1.0 - z_map_smoothness(z_map))
+
+
+# --- Phase 1.9: sharp-structure preservation metrics ------------------------
+
+
+def _norm_plane(image: np.ndarray) -> np.ndarray:
+    arr = np.asarray(image, dtype=np.float32)
+    lo, hi = np.percentile(arr, [1.0, 99.0])
+    return np.clip((arr - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0)
+
+
+def is_fluorescence_like(stack: np.ndarray) -> bool:
+    """Heuristic: dark background with sparse bright structures (DAPI/fluorescence)."""
+
+    z = stack.shape[0]
+    plane = _norm_plane(np.asarray(stack[z // 2], dtype=np.float32))
+    median = float(np.median(plane))
+    p99 = float(np.percentile(plane, 99.0))
+    foreground_fraction = float(np.mean(plane > median + 0.2))
+    return bool(median < 0.30 and foreground_fraction < 0.30 and (p99 - median) > 0.30)
+
+
+def local_win_loss_fractions(
+    candidate: np.ndarray, best_z: np.ndarray, mask: np.ndarray | None = None
+) -> tuple[float, float]:
+    """Fraction of (masked) pixels where candidate is locally sharper / less sharp than best-z."""
+
+    diff = focus_energy_map(candidate) - focus_energy_map(best_z)
+    if mask is not None and np.any(mask):
+        diff = diff[mask]
+    if diff.size == 0:
+        return 0.0, 0.0
+    eps = 1e-7
+    return float(np.mean(diff > eps)), float(np.mean(diff < -eps))
+
+
+def softening_score(
+    candidate: np.ndarray, best_z: np.ndarray, mask: np.ndarray | None = None
+) -> float:
+    """Loss of local sharpness vs best-z (0 = no softening, higher = more softening)."""
+
+    ec = focus_energy_map(candidate)
+    eb = focus_energy_map(best_z)
+    if mask is not None and np.any(mask):
+        ec, eb = ec[mask], eb[mask]
+    if eb.size == 0:
+        return 0.0
+    loss = np.maximum(eb - ec, 0.0)
+    return float(np.mean(loss) / (np.mean(eb) + 1e-7))
+
+
+def nuclear_sharpness_score(image: np.ndarray, mask: np.ndarray | None = None) -> float:
+    """Mean local gradient energy over the (cell/nuclear) mask."""
+
+    e = focus_energy_map(image)
+    if mask is not None and np.any(mask):
+        return float(np.mean(e[mask]))
+    return float(np.mean(e))
+
+
+def segmentation_snr(image: np.ndarray, mask: np.ndarray | None = None) -> float:
+    """Downstream-relevant proxy: foreground/background separation in the cell region.
+
+    Higher = brighter, better-separated structures (nuclei/cells) over background,
+    which is what makes segmentation/counting easier. Computed as
+    (mean foreground - mean background) / std(background) within the mask.
+    """
+
+    img = np.asarray(image, dtype=np.float32)
+    region = img[mask] if (mask is not None and np.any(mask)) else img.ravel()
+    if region.size < 16:
+        return 0.0
+    thr = float(np.percentile(region, 75.0))
+    fg = region[region >= thr]
+    bg = region[region < thr]
+    if fg.size == 0 or bg.size == 0:
+        return 0.0
+    return float((float(np.mean(fg)) - float(np.mean(bg))) / (float(np.std(bg)) + 1e-6))

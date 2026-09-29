@@ -13,6 +13,7 @@ from chip_focus_qc.fusion import (
     FusionResult,
     PatchGrid,
     fuse_stack,
+    hard_patch_best_plane_fusion,
     robust_normalize_stack,
     select_z_and_confidence,
 )
@@ -92,6 +93,18 @@ def patch_focus_blending(
     **_: object,
 ) -> FusionResult:
     return fuse_stack(stack, config, scoring_stack=scoring_stack, artifact_mask=artifact_mask)
+
+
+def hard_patch_best_plane(
+    stack: np.ndarray,
+    config: FocusQCConfig,
+    scoring_stack: np.ndarray | None = None,
+    artifact_mask: np.ndarray | None = None,
+    **_: object,
+) -> FusionResult:
+    return hard_patch_best_plane_fusion(
+        stack, config, scoring_stack=scoring_stack, artifact_mask=artifact_mask
+    )
 
 
 def max_focus_projection(stack: np.ndarray, config: FocusQCConfig, **_: object) -> FusionResult:
@@ -210,7 +223,23 @@ _SPECS: list[AlgorithmSpec] = [
         fallback_allowed=False,
         fallback_to=None,
         description="Overlapping patch focus selection with overlap-add blending.",
-        aliases=("patch_focus_blending",),
+        aliases=("patch_focus_blending", "patch_overlap_add"),
+    ),
+    AlgorithmSpec(
+        name="hard_patch_best_plane",
+        func=hard_patch_best_plane,
+        status=STATUS_STABLE,
+        expected_speed="medium",
+        expected_quality="high",
+        supports_gpu=False,
+        supports_chunking=False,
+        requires_optional_dependency=False,
+        dependency_module=None,
+        fallback_allowed=False,
+        fallback_to=None,
+        description="Hard local best-plane selection with seam-aware border feathering "
+        "(no cross-z averaging; preserves sharp nuclei/fluorescence).",
+        aliases=("hard_patch",),
     ),
     AlgorithmSpec(
         name="max_focus",

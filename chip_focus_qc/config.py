@@ -18,11 +18,11 @@ class FocusQCConfig:
     resource_profile: str = "auto"
     auto_parameters: bool = True
     require_gpu: bool = False
-    target_cpu_fraction: float = 0.80
-    target_memory_fraction: float = 0.80
+    target_cpu_fraction: float = 0.70  # use ~70% of available CPU resources
+    target_memory_fraction: float = 0.70
     max_workers: int | str = "auto"
     chunk_size: int | str = "auto"
-    gpu_memory_fraction: float = 0.80
+    gpu_memory_fraction: float = 0.70
     backend: str = "auto"
     patch_size: int = 96
     patch_stride: int = 48
@@ -53,6 +53,8 @@ class FocusQCConfig:
     # --- Phase 1.7: recommended-output logic ---
     recommend_min_roi_improvement: float = 0.02
     recommend_max_artifact_risk: float = 0.45
+    recommend_max_softening: float = 0.20  # max acceptable loss of sharp detail vs best-z
+    recommend_max_seam_artifact: float = 0.35
     # --- Phase 1.8: do-no-harm confidence gate ---
     # The fused image is built on top of best-z; fused content is only kept where
     # it is BOTH clearly sharper and confident, so output is never worse than best-z.

@@ -20,23 +20,30 @@ def load_focus_scores(csv_path: Path) -> pd.DataFrame:
     return table
 
 
+#: Minimum columns the GUI needs; everything else is read tolerantly.
+_CORE_FUSION_COLUMNS = ["file_name", "fused_image_path", "best_z_reference_path"]
+
+
 def load_fusion_scores(output_dir: Path) -> pd.DataFrame:
-    """Load fusion score table from the standard output layout."""
+    """Load fusion score table from the standard output layout.
+
+    Only a small set of core columns is required so results written by any recent
+    schema version still load; the GUI reads the rest tolerantly.
+    """
 
     csv_path = Path(output_dir) / "focus_scores" / "fusion_scores.csv"
     if not csv_path.exists():
         raise FileNotFoundError(f"Fusion score CSV not found: {csv_path}")
     table = pd.read_csv(csv_path)
-    missing = [column for column in FUSION_COLUMNS if column not in table.columns]
+    missing = [c for c in _CORE_FUSION_COLUMNS if c not in table.columns]
     if missing:
-        raise ValueError(f"Malformed fusion score CSV. Missing columns: {missing}")
+        raise ValueError(f"Not a fusion results CSV (missing {missing}): {csv_path}")
     return table
 
 
 def fused_preview_path_for_row(row: pd.Series) -> Path:
-    fused_path = Path(str(row["fused_image_path"]))
-    output_root = fused_path.parent.parent
-    return output_root / "previews" / f"{fused_path.stem}.png"
+    # Per-series layout: the preview PNG sits next to the fused output (fused.png).
+    return Path(str(row["fused_image_path"])).with_suffix(".png")
 
 
 def best_z_reference_path_for_row(row: pd.Series) -> Path:

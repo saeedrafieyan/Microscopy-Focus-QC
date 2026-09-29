@@ -55,7 +55,9 @@ def _add_qc_args(parser: argparse.ArgumentParser) -> None:
 def _add_fusion_args(parser: argparse.ArgumentParser) -> None:
     _add_qc_args(parser)
     parser.add_argument("--patch-stride", type=int)
-    parser.add_argument("--algorithm", choices=("auto", "patch", "pyramid", "wavelet", "max_focus", "best_z", "deep_edof"))
+    parser.add_argument("--algorithm", choices=(
+        "auto", "patch", "patch_overlap_add", "hard_patch_best_plane", "hard_patch",
+        "pyramid", "wavelet", "max_focus", "best_z", "deep_edof"))
     parser.add_argument("--fusion-window-type", choices=("hann", "gaussian", "cosine", "uniform"))
     parser.add_argument("--z-smoothing-enabled", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--z-smoothing-strength", type=float)
