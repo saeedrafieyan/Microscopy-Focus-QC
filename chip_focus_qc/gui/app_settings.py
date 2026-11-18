@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 SETTINGS_PATH = Path.home() / ".microscopy_focus_qc.json"
-DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "standard"}
+DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "standard", "analysis": ""}
 
 
 def load_settings() -> dict:

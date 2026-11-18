@@ -26,7 +26,7 @@ import pandas as pd
 
 from chip_focus_qc import __version__
 from chip_focus_qc.core.depth_edf import EDFResult, depth_map_edf, select_backend
-from chip_focus_qc.nd2_io import ND2Field, is_already_focused, iter_nd2_fields
+from chip_focus_qc.nd2_io import ND2Field, is_already_focused, iter_nd2_fields  # noqa: F401
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +48,13 @@ SUMMARY_COLUMNS = [
     "sharpness_gain", "edge_fraction", "confidence", "backend", "seconds",
     "composite_png", "channel_pngs", "channel_tifs", "best_plane_pngs",
     "best_plane_composite_png", "depth_pngs", "file_path", "software_version",
+    "Analysis", "chips_overlay_png", "chip_files",
 ]
+
+#: Analysis tables (one row per chip / per myotube), merged across runs by file name.
+EPSILON_TABLE = "epsilon_summary.csv"
+THICKNESS_TABLE = "myotube_thickness_summary.csv"
+THICKNESS_ALL_TABLE = "myotube_thickness_all.csv"
 
 QUALITY_ORDER = {"Could not read": 3, "Check": 2, "Good": 1, "Single plane": 0}
 
@@ -198,7 +204,7 @@ def output_dir_for(output_root: Path) -> Path:
     return Path(output_root) / FOCUSED_DIR
 
 
-def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops) -> dict:
+def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None) -> dict:
     started = time.perf_counter()
     details = out_dir / DETAILS_DIR
     base = _safe(field.base_name)
@@ -250,9 +256,27 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops) -> dict:
         field_label.append(f"Position {(field.position_index or 0) + 1} of {field.num_positions}")
     if field.multi_time:
         field_label.append(f"Time point {field.time_index + 1} of {field.num_times}")
+    field_text = ", ".join(field_label) or "-"
+    extra: dict = {"Analysis": "", "chips_overlay_png": "", "chip_files": ""}
+    tables: dict = {}
+    if analysis is not None and analysis.enabled:
+        from chip_focus_qc.analysis.pipeline import analyze_image
+
+        res = analyze_image(
+            file_name=field.file_path.name, base=base, field_label=field_text,
+            channels=[(name, final) for name, _, _, final, _ in per_channel],
+            pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
+            out_dir=out_dir, settings=analysis,
+        )
+        extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
+                 "chip_files": json.dumps(res["chip_files"])}
+        tables = {EPSILON_TABLE: res["epsilon_rows"], THICKNESS_TABLE: res["thickness_rows"],
+                  THICKNESS_ALL_TABLE: res["thickness_all"]}
     return {
+        **extra,
+        "_tables": tables,
         "File": field.file_path.name,
-        "Field": ", ".join(field_label) or "-",
+        "Field": field_text,
         "Channels": ", ".join(field.channel_names),
         "Planes": num_z,
         "Result": next(iter(results)) if len(results) == 1 else "Mixed (see note)",
@@ -274,10 +298,18 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops) -> dict:
     }
 
 
-def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None) -> list[dict]:
+def iter_fields(path: Path):
+    """Fields of an ND2 or TIFF file."""
+
+    from chip_focus_qc.tiff_io import is_tiff, iter_tiff_fields
+
+    return iter_tiff_fields(Path(path)) if is_tiff(path) else iter_nd2_fields(Path(path))
+
+
+def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None, analysis=None) -> list[dict]:
     ops = ops or select_backend("auto")
     out_dir.mkdir(parents=True, exist_ok=True)
-    return [process_field(f, out_dir, detail=detail, ops=ops) for f in iter_nd2_fields(Path(path))]
+    return [process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis) for f in iter_fields(Path(path))]
 
 
 def error_row(path: Path, message: str) -> dict:
@@ -316,6 +348,32 @@ def _write_summary(output_root: Path, new_rows: list[dict], processed_files: set
     return table
 
 
+def load_table(output_root: Path, name: str) -> pd.DataFrame:
+    path = output_dir_for(output_root) / name
+    if not path.exists():
+        return pd.DataFrame()
+    return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+
+
+def _write_table(output_root: Path, name: str, new_rows: list[dict], processed_names: set[str]) -> None:
+    """Merge an analysis table: rows of re-processed files are replaced, others kept."""
+
+    old = load_table(output_root, name)
+    if not old.empty and "File" in old.columns:
+        old = old[~old["File"].isin(processed_names)]
+    new = pd.DataFrame(new_rows)
+    if new.empty and old.empty:
+        return
+    table = pd.concat([old, new.astype(str)], ignore_index=True) if not old.empty else new
+    sort_cols = [c for c in ("File", "Field", "Chip", "Myotube") if c in table.columns]
+    if sort_cols:
+        table = table.sort_values(sort_cols, kind="stable",
+                                  key=lambda col: pd.to_numeric(col, errors="coerce").fillna(0)
+                                  if col.name in ("Chip", "Myotube") else col)
+    path = output_dir_for(output_root) / name
+    table.to_csv(path, index=False, encoding="utf-8-sig")
+
+
 def run_focus_images(
     files: list[Path],
     output_root: Path,
@@ -324,8 +382,14 @@ def run_focus_images(
     device: str = "auto",
     on_file_done=None,
     should_stop=None,
+    analysis=None,
+    skip_already_focused: bool = True,
 ) -> pd.DataFrame:
-    """Make focused images for ``files``. Already-focused Nikon files are skipped.
+    """Make focused images for ``files`` (ND2 or TIFF), optionally followed by analysis
+    (chip splitting, epsilon, myotube thickness; see ``analysis.pipeline``).
+
+    Nikon's already-focused files are skipped unless ``skip_already_focused`` is False
+    (then they are used as-is, e.g. to analyse them).
 
     ``on_file_done(rows, file_name, index, total)`` is called after each file;
     ``should_stop()`` lets the GUI cancel between files.
@@ -334,19 +398,23 @@ def run_focus_images(
     out_dir = output_dir_for(output_root)
     out_dir.mkdir(parents=True, exist_ok=True)
     # Absolute paths so results match the GUI file list regardless of working directory.
-    todo = [Path(f).resolve() for f in files if not is_already_focused(Path(f))]
+    todo = [Path(f).resolve() for f in files if not (skip_already_focused and is_already_focused(Path(f)))]
     ops = select_backend(device)
     LOGGER.info("Focus engine backend: %s", ops.name)
     rows: list[dict] = []
     done: set[str] = set()
+    tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: []}
     for i, path in enumerate(todo, start=1):
         if should_stop is not None and should_stop():
             break
         try:
-            file_rows = process_file(path, out_dir, detail=detail, ops=ops)
+            file_rows = process_file(path, out_dir, detail=detail, ops=ops, analysis=analysis)
         except Exception as exc:  # a damaged file must never stop the batch
             LOGGER.warning("Could not process %s: %s", path, exc)
             file_rows = [error_row(path, f"{type(exc).__name__}: {exc}")]
+        for row in file_rows:
+            for name, trows in (row.pop("_tables", None) or {}).items():
+                tables[name].extend(trows)
         rows.extend(file_rows)
         done.add(str(path))
         if on_file_done is not None:
@@ -354,4 +422,8 @@ def run_focus_images(
                 on_file_done(file_rows, path.name, i, len(todo))
             except Exception:
                 LOGGER.exception("on_file_done callback failed for %s", path.name)
+    if analysis is not None and analysis.enabled:
+        names = {Path(p).name for p in done}
+        for name, trows in tables.items():
+            _write_table(output_root, name, trows, names)
     return _write_summary(output_root, rows, done)

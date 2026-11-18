@@ -25,7 +25,7 @@ Write-Host "Building Microscopy-Focus-QC $Version into $BuildDir"
 if (-not (Test-Path $Py)) { uv venv --python 3.13 $Venv }
 $env:VIRTUAL_ENV = $Venv
 uv pip install numpy pandas "nd2>=0.10" "dask[array]" resource-backed-dask-array PyYAML tqdm matplotlib `
-    Pillow pyarrow psutil tifffile "PySide6-Essentials>=6.5" scipy pyinstaller
+    Pillow pyarrow psutil tifffile "PySide6-Essentials>=6.5" scipy scikit-image pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "dependency install failed" }
 
 Push-Location $Repo

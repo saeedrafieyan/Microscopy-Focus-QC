@@ -89,11 +89,24 @@ def build_parser() -> argparse.ArgumentParser:
     focus = subparsers.add_parser(
         "focus", help="Make all-in-focus images (simple, recommended workflow)."
     )
-    focus.add_argument("--input", type=Path, required=True, help="ND2 file or folder of ND2 files.")
+    focus.add_argument("--input", type=Path, required=True, help="ND2/TIFF file or a folder of them.")
     focus.add_argument("--output", type=Path, required=True, help="Output folder.")
     focus.add_argument("--detail", choices=["standard", "maximum"], default="standard")
     focus.add_argument("--device", choices=["auto", "cuda", "cpu", "numpy"], default="auto")
     focus.add_argument("--log-level", default="INFO")
+    focus.add_argument("--measure", action="store_true",
+                       help="Also split chips and measure orientation (epsilon) and myotube thickness.")
+    focus.add_argument("--chips", type=int, default=None, help="Chips per image (default: detect).")
+    focus.add_argument("--no-split", action="store_true", help="Do not split images into chips.")
+    focus.add_argument("--channel", default="auto", help="Channel to measure (default: myosin/FITC).")
+    focus.add_argument("--no-bandpass", action="store_true")
+    focus.add_argument("--bandpass-large", type=float, default=40.0)
+    focus.add_argument("--bandpass-small", type=float, default=3.0)
+    focus.add_argument("--no-equalize", action="store_true")
+    focus.add_argument("--no-thickness", action="store_true")
+    focus.add_argument("--no-orientation", action="store_true")
+    focus.add_argument("--include-nikon-focused", action="store_true",
+                       help="Also use Nikon 'Focused EDF' files (as-is) instead of skipping them.")
 
     fuse = subparsers.add_parser("fuse", help="Run all-in-focus z-stack fusion.")
     _add_shared_args(fuse)
@@ -172,14 +185,32 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "focus":
         from chip_focus_qc.focus_images import run_focus_images
 
-        files = sorted(args.input.glob("*.nd2")) if args.input.is_dir() else [args.input]
+        from chip_focus_qc.analysis.pipeline import AnalysisSettings
+        from chip_focus_qc.analysis.preprocess import PreprocessSettings
+
+        if args.input.is_dir():
+            files = sorted({f for pat in ("*.nd2", "*.tif", "*.tiff") for f in args.input.glob(pat)})
+        else:
+            files = [args.input]
+        analysis = AnalysisSettings(
+            enabled=args.measure, split_chips=not args.no_split, expected_chips=args.chips,
+            orientation=not args.no_orientation, thickness=not args.no_thickness,
+            analysis_channel=args.channel,
+            preprocess=PreprocessSettings(
+                bandpass=not args.no_bandpass, bandpass_large_px=args.bandpass_large,
+                bandpass_small_px=args.bandpass_small, equalize=not args.no_equalize,
+            ),
+        )
 
         def _progress(rows, name, i, total):
             for row in rows:
                 field = "" if row["Field"] in ("", "-") else f" {row['Field']}"
                 print(f"[{i}/{total}] {row['File']}{field}: {row['Quality']} - {row['Note']}", flush=True)
+                if row.get("Analysis"):
+                    print(f"        {row['Analysis']}", flush=True)
 
-        run_focus_images(files, args.output, detail=args.detail, device=args.device, on_file_done=_progress)
+        run_focus_images(files, args.output, detail=args.detail, device=args.device, on_file_done=_progress,
+                         analysis=analysis, skip_already_focused=not args.include_nikon_focused)
         return 0
 
     config = _config_from_args(args)

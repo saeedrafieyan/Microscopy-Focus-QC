@@ -173,7 +173,10 @@ def test_simple_window_shows_results(tmp_path, monkeypatch):
     w = SimpleWindow()
     assert w.file_list.count() == 2
     nikon = [w.file_list.item(i) for i in range(2) if "Nikon" in w.file_list.item(i).text()][0]
-    assert not nikon.flags() & Qt.ItemFlag.ItemIsUserCheckable
+    # Nikon-focused files are greyed out and never part of "process all"; they can be
+    # ticked explicitly to be measured.
+    assert nikon.foreground().color().name() == "#8c959f"
+    assert nikon.data(Qt.ItemDataRole.UserRole) not in w._processable_files()
     item = [w.file_list.item(i) for i in range(2) if w.file_list.item(i) is not nikon][0]
     w.file_list.setCurrentItem(item)
     assert "Good" in w.quality_badge.text()

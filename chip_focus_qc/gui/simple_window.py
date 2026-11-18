@@ -19,6 +19,7 @@ from pathlib import Path
 import pandas as pd
 
 from chip_focus_qc import PROJECT_NAME, __version__
+from chip_focus_qc.analysis.pipeline import AnalysisSettings
 from chip_focus_qc.focus_images import (
     DETAIL_LEVELS,
     load_summary,
@@ -29,6 +30,7 @@ from chip_focus_qc.gui.app_settings import load_settings, save_settings
 from chip_focus_qc.gui.qt_compat import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QColor,
     QComboBox,
     QDialog,
@@ -65,6 +67,9 @@ QUALITY_STYLE = {
     "Single plane": ("#57606a", "● Single plane"),
 }
 COMPOSITE = "Composite"
+CHIPS_VIEW = "Chips"
+IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff")
+CHIP_CHOICES = [("Automatic", None), ("1 (no splitting)", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6)]
 
 
 class FocusWorker(QObject):
@@ -72,9 +77,9 @@ class FocusWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, files: list[Path], results_root: Path, detail: str) -> None:
+    def __init__(self, files: list[Path], results_root: Path, detail: str, analysis: AnalysisSettings) -> None:
         super().__init__()
-        self.files, self.results_root, self.detail = files, results_root, detail
+        self.files, self.results_root, self.detail, self.analysis = files, results_root, detail, analysis
         self._stop = False
 
     def stop(self) -> None:
@@ -85,7 +90,9 @@ class FocusWorker(QObject):
             table = run_focus_images(
                 self.files, self.results_root, detail=self.detail,
                 on_file_done=lambda rows, name, i, n: self.file_done.emit(rows, name, i, n),
-                should_stop=lambda: self._stop,
+                should_stop=lambda: self._stop, analysis=self.analysis,
+                # The window decides which Nikon-focused files to include (only ticked ones).
+                skip_already_focused=False,
             )
             self.finished.emit(table)
         except Exception as exc:  # surfaced to the user, never a silent freeze
@@ -115,6 +122,10 @@ class SimpleWindow(QMainWindow):
         self._worker: FocusWorker | None = None
         self._advanced = None
         self._current_rows: list[dict] = []
+        try:
+            self.analysis = AnalysisSettings.from_dict(json.loads(settings.get("analysis") or "{}"))
+        except (ValueError, TypeError):
+            self.analysis = AnalysisSettings()
         self._build_ui()
         self.detail_combo.setCurrentIndex(max(0, list(DETAIL_LEVELS).index(settings.get("detail", "standard"))
                                               if settings.get("detail") in DETAIL_LEVELS else 0))
@@ -189,7 +200,7 @@ class SimpleWindow(QMainWindow):
         v.addLayout(row)
 
         v.addSpacing(6)
-        v.addWidget(QLabel("<b>2.</b> Choose detail and start"))
+        v.addWidget(QLabel("<b>2.</b> Choose options and start"))
         detail_row = QHBoxLayout()
         detail_row.addWidget(QLabel("Detail:"))
         self.detail_combo = QComboBox()
@@ -201,6 +212,31 @@ class SimpleWindow(QMainWindow):
         )
         detail_row.addWidget(self.detail_combo, stretch=1)
         v.addLayout(detail_row)
+
+        v.addSpacing(4)
+        self.measure_check = QCheckBox("Also measure orientation (\u03b5) and myotube thickness")
+        self.measure_check.setChecked(self.analysis.enabled)
+        self.measure_check.setToolTip(
+            "After focusing: split chips, run Directionality on the myosin channel, fit \u03b5, and measure "
+            "myotube thickness. Results: epsilon_summary.csv and myotube_thickness_*.csv."
+        )
+        self.measure_check.toggled.connect(self._analysis_changed)
+        v.addWidget(self.measure_check)
+        chips_row = QHBoxLayout()
+        chips_row.addWidget(QLabel("Chips per image:"))
+        self.chips_combo = QComboBox()
+        for text, value in CHIP_CHOICES:
+            self.chips_combo.addItem(text, value)
+        self.chips_combo.setCurrentIndex(max(0, self.chips_combo.findData(self.analysis.expected_chips)))
+        self.chips_combo.setToolTip("If you know how many chips each image shows, choose it: the split is "
+                                    "more reliable. 'Automatic' finds separate tissue regions.")
+        self.chips_combo.currentIndexChanged.connect(lambda *_: self._analysis_changed())
+        chips_row.addWidget(self.chips_combo, stretch=1)
+        self.analysis_settings_button = QPushButton("Settings\u2026")
+        self.analysis_settings_button.clicked.connect(self._open_analysis_settings)
+        chips_row.addWidget(self.analysis_settings_button)
+        v.addLayout(chips_row)
+        self._analysis_changed(save=False)
 
         self.run_button = QPushButton("Make focused images")
         self.run_button.setMinimumHeight(44)
@@ -313,7 +349,7 @@ class SimpleWindow(QMainWindow):
         )
 
     def _change_dataset(self) -> None:
-        value = QFileDialog.getExistingDirectory(self, "Select the folder with your ND2 files", self.dataset_root)
+        value = QFileDialog.getExistingDirectory(self, "Select the folder with your ND2 or TIFF files", self.dataset_root)
         if not value:
             return
         follow = not self.results_root or self.results_root == self.dataset_root
@@ -365,19 +401,26 @@ class SimpleWindow(QMainWindow):
         current = self.file_list.currentItem().data(Qt.ItemDataRole.UserRole) if self.file_list.currentItem() else None
         self.file_list.clear()
         if not self.dataset_root or not Path(self.dataset_root).is_dir():
-            self.status_label.setText("Choose the folder that contains your ND2 files (Change… at the top).")
+            self.status_label.setText("Choose the folder that contains your ND2 or TIFF files (Change… at the top).")
             return
-        files = sorted(Path(self.dataset_root).glob("*.nd2"), key=lambda p: p.name.lower())
+        root = Path(self.dataset_root)
+        found = {f.resolve() for pat in IMAGE_PATTERNS for f in root.glob(pat) if f.is_file()}
+        files = sorted(found, key=lambda p: p.name.lower())
         todo = 0
         for f in files:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, str(f))
             if is_already_focused(f):
-                item.setText(f"{f.name}   (already focused by Nikon)")
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                rows = self._rows_for(str(f))
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if str(f) in checked else Qt.CheckState.Unchecked)
+                if rows:
+                    self._decorate(item, f.name, rows)
+                else:
+                    item.setText(f"{f.name}   (already focused by Nikon)")
+                    item.setToolTip("Already an all-in-focus image made by Nikon NIS: it is not refocused.\n"
+                                    "Tick it only if you want it measured (chips, \u03b5, thickness).")
                 item.setForeground(QColor("#8c959f"))
-                item.setToolTip("This file is already an all-in-focus image made by Nikon NIS.\n"
-                                "It is not processed again.")
             else:
                 todo += 1
                 rows = self._rows_for(str(f))
@@ -418,8 +461,14 @@ class SimpleWindow(QMainWindow):
         return out
 
     def _processable_files(self) -> list[str]:
-        return [self.file_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.file_list.count())
-                if self.file_list.item(i).flags() & Qt.ItemFlag.ItemIsUserCheckable]
+        """'Process all' = every file except Nikon's already-focused ones (tick those explicitly)."""
+
+        out = []
+        for i in range(self.file_list.count()):
+            path = self.file_list.item(i).data(Qt.ItemDataRole.UserRole)
+            if not is_already_focused(Path(path)):
+                out.append(path)
+        return out
 
     # ------------------------------------------------------------------ running
 
@@ -430,7 +479,7 @@ class SimpleWindow(QMainWindow):
         if not files:
             all_files = self._processable_files()
             if not all_files:
-                self._message("There are no ND2 files to process in this folder.")
+                self._message("There are no ND2 or TIFF files to process in this folder.")
                 return
             answer = QMessageBox.question(self, WINDOW_TITLE,
                                           f"No files are ticked. Process all {len(all_files)} files?")
@@ -449,7 +498,7 @@ class SimpleWindow(QMainWindow):
         self._run_started = time.monotonic()
 
         self._thread = QThread()
-        self._worker = FocusWorker([Path(f) for f in files], Path(self.results_root), detail)
+        self._worker = FocusWorker([Path(f) for f in files], Path(self.results_root), detail, self.analysis)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.file_done.connect(self._on_file_done)
@@ -520,11 +569,12 @@ class SimpleWindow(QMainWindow):
             return
         path = item.data(Qt.ItemDataRole.UserRole)
         name = Path(path).name
-        if is_already_focused(Path(path)):
-            self._show_message_state(name, "This file is already an all-in-focus image made by Nikon NIS, "
-                                           "so it is not processed again.")
-            return
         rows = self._rows_for(path)
+        if is_already_focused(Path(path)) and not rows:
+            self._show_message_state(name, "This file is already an all-in-focus image made by Nikon NIS, "
+                                           "so it is not refocused. Tick it if you want it measured "
+                                           "(chips, \u03b5, thickness).")
+            return
         if not rows:
             self._show_message_state(name, "Not processed yet. Tick it and press “Make focused images”.")
             return
@@ -571,14 +621,18 @@ class SimpleWindow(QMainWindow):
         except ValueError:
             planes = 0
         plane_text = f"{planes} plane" + ("" if planes == 1 else "s")
+        analysis = str(row.get("Analysis") or "").strip()
+        analysis_html = (f"<br><b>Measurements:</b> {analysis.replace(' | ', ' &nbsp;|&nbsp; ')}"
+                         if analysis else "")
         self.note_label.setText(f"<b>{row.get('Result')}</b> · {plane_text} · "
-                                f"{row.get('Channels')}<br>{row.get('Note')}")
+                                f"{row.get('Channels')}<br>{row.get('Note')}{analysis_html}")
         # Nothing to compare against when only one plane was recorded.
         self.before_button.setEnabled(planes > 1)
         if planes <= 1 and self.before_button.isChecked():
             self.before_button.setChecked(False)
         channels = list(_json(row.get("channel_pngs")).keys())
-        self._set_channels(([COMPOSITE] if row.get("composite_png") else []) + channels)
+        self._set_channels(([COMPOSITE] if row.get("composite_png") else []) + channels
+                           + ([CHIPS_VIEW] if row.get("chips_overlay_png") else []))
         self._show_image(reset=True)
 
     def _set_channels(self, names: list[str]) -> None:
@@ -603,6 +657,9 @@ class SimpleWindow(QMainWindow):
             return None, ""
         name = button.text()
         before = self.before_button.isChecked()
+        if name == CHIPS_VIEW:
+            overlay = row.get("chips_overlay_png")
+            return (Path(overlay) if overlay else None), "Chips found in this image (numbered as in the tables)"
         if name == COMPOSITE:
             path = row.get("best_plane_composite_png") if before else row.get("composite_png")
         else:
@@ -653,6 +710,24 @@ class SimpleWindow(QMainWindow):
             self._message(f"Could not save feedback:\n{exc}")
 
     # ------------------------------------------------------------------ misc
+
+    def _analysis_changed(self, *_args, save: bool = True) -> None:
+        self.analysis.enabled = self.measure_check.isChecked()
+        self.analysis.expected_chips = self.chips_combo.currentData()
+        self.chips_combo.setEnabled(self.analysis.enabled and self.analysis.split_chips)
+        self.analysis_settings_button.setEnabled(self.analysis.enabled)
+        if save:
+            save_settings({"analysis": json.dumps(self.analysis.as_dict())})
+
+    def _open_analysis_settings(self) -> None:
+        from chip_focus_qc.gui.analysis_dialog import AnalysisDialog
+
+        row = self._row()
+        channels = [c.strip() for c in str(row.get("Channels", "")).split(",") if c.strip()] if row else []
+        dlg = AnalysisDialog(self.analysis, channels, self)
+        if dlg.exec():
+            self.analysis = dlg.result_settings(self.analysis)
+            self._analysis_changed()
 
     def _open_advanced(self) -> None:
         from chip_focus_qc.gui.main_window import MainWindow

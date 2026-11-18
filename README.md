@@ -55,7 +55,7 @@ Each result appears as soon as its file is finished (usually a few seconds).
 | ⚠ Check | Worth a look. Usually a large part of the sample is sharpest at the very first or last plane, so it may reach beyond the depth you imaged — use a wider z-range next time. |
 | ● Single plane | Only one plane was recorded; it is copied as-is. |
 | ✖ Could not read | The file is damaged or incomplete. |
-| greyed out | A file Nikon NIS already focused ("Focused EDF Document", "FocusedDoc"). Not processed again. |
+| greyed out | A file Nikon NIS already focused ("Focused EDF Document", "FocusedDoc"). Not refocused and left out of "process all"; tick it if you want it measured. |
 
 **Where the results are** — press **📂 Open results folder**. Inside `Focused images/`:
 
@@ -68,6 +68,38 @@ Each result appears as soon as its file is finished (usually a few seconds).
 | `feedback.csv` | Your 👍/👎 ratings. |
 | `_details/` | The "best single plane" images and depth maps used for comparison. You can ignore this folder. |
 
+**Measuring myotube orientation (ε) and thickness**
+
+The program reads `.nd2` and `.tif`/`.tiff` files (single images, multi-channel and
+multi-page stacks, z-stacks). To measure:
+
+1. Tick **Also measure orientation (ε) and myotube thickness**.
+2. Set **Chips per image** (e.g. **3** if every image shows three chips). *Automatic*
+   finds the separate tissue regions itself.
+3. Press **Make focused images**. Click a file, then **Chips** to check how the image
+   was split. The chips are numbered left to right (or top to bottom), and the numbers
+   match the tables.
+
+**Settings…** lets you switch the steps before Directionality on or off and change
+their parameters: Bandpass (40 / 3 px), Equalize histogram, then 8-bit and Directionality
+(always on). It also sets which channel is measured (automatic = myosin/FITC). The steps
+and parameters used are recorded for every image.
+
+Results, also in `Focused images/`:
+
+| File | Contents |
+|------|----------|
+| `epsilon_summary.csv` | **One row per chip:** file, chip, channel, **ε**, preferred angle θ₀, fit R², Fiji-style Gaussian fit values, steps and parameters used. |
+| `myotube_thickness_summary.csv` | One row per chip: number of myotubes measured, **mean**, median, SD, min and max thickness (µm). |
+| `myotube_thickness_all.csv` | **Every measured myotube:** file, chip, myotube number, thickness and length (µm). |
+| `Chips/<file>_chip<k>_<channel>.tif` | Each chip and channel as a separate image (16-bit, original values, pixel size). |
+| `_details/directionality/` | Per chip: the full Directionality histogram (CSV) and a plot of the histogram with the ε fit. |
+| `_details/thickness/` | Per chip: an image showing which myotubes were measured (outlines green, centre lines magenta). |
+
+ε comes from the corrected CODF fit (preferred angle θ₀ fitted together with ε, amplitude
+fixed by normalisation). It reproduces the corrected Excel workbook exactly. The text for
+the Materials and Methods section is in [docs/methods.md](docs/methods.md).
+
 **Command line (optional)**
 
 ```
@@ -75,6 +107,8 @@ python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 ```
 
 Add `--detail maximum` for finer structures, `--device cpu` to avoid the graphics card.
+Add `--measure --chips 3` to also split chips and measure ε and thickness
+(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--channel FITC` adjust it).
 
 **How good is it?** On the Nikon EDF documents in `newpics/`
 (`scripts/compare_with_nikon.py`), our images reach on average **0.94 of the Nikon

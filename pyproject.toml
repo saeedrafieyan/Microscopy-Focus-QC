@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chip-focus-qc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Microscopy-Focus-QC: center-weighted focus QC and all-in-focus fusion for Nikon ND2 z-stacks of cell-culture chips."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ dependencies = [
   "tifffile>=2023.2",
   "PySide6>=6.5",
   "scipy>=1.9",
+  "scikit-image>=0.20",
   "dask[array]>=2023.1",
   "resource-backed-dask-array>=0.1",
 ]

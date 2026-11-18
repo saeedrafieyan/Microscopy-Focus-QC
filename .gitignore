@@ -51,3 +51,8 @@ outputs*/
 
 # Local pytest temp
 .pytmp/
+
+# Local assistant/tooling files
+.claude/
+CLAUDE.md
+graphify-out/

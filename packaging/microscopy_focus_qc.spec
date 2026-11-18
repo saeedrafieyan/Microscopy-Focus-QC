@@ -7,7 +7,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).parent  # noqa: F821  (SPECPATH is provided by PyInstaller)
 
-hiddenimports = collect_submodules("chip_focus_qc") + collect_submodules("nd2")
+hiddenimports = (collect_submodules("chip_focus_qc") + collect_submodules("nd2")
+                 + ["skimage.morphology", "skimage.morphology._skeletonize"])
 datas = collect_data_files("nd2")
 
 a = Analysis(  # noqa: F821
@@ -19,7 +20,7 @@ a = Analysis(  # noqa: F821
         # GPU engine is optional; the installed app uses the SciPy CPU engine.
         "torch", "torchvision", "cupy",
         # Development / optional extras not needed at runtime.
-        "skimage", "pytest", "IPython", "jupyter", "notebook", "tkinter",
+        "pytest", "IPython", "jupyter", "notebook", "tkinter",
         "PyQt5", "PyQt6", "PySide2",
     ],
     noarchive=False,

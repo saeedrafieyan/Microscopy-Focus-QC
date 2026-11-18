@@ -34,7 +34,21 @@ def _selftest(out_dir: Path) -> int:
         r = depth_map_edf(stack, ops=ops)
         _save_tiff(r.image, out_dir / "selftest.tif", "uint16", 0.74)
         _save_png(np.clip((r.image - 1000) / 4000, 0, 1), out_dir / "selftest.png")
-        lines += [f"backend {ops.name}", f"gain {r.sharpness_gain:+.3f}", f"verdict {judge(r, 5).quality}", "OK"]
+        lines += [f"backend {ops.name}", f"gain {r.sharpness_gain:+.3f}", f"verdict {judge(r, 5).quality}"]
+
+        # Measurements: Directionality -> epsilon, and thickness (needs scikit-image).
+        from chip_focus_qc.analysis.directionality import directionality
+        from chip_focus_qc.analysis.epsilon import fit_epsilon
+        from chip_focus_qc.analysis.preprocess import PreprocessSettings, preprocess
+        from chip_focus_qc.analysis.thickness import measure_thickness
+
+        yy, xx = np.mgrid[0:300, 0:400]
+        lines_img = ((np.abs(((-np.sin(0.5) * xx - np.cos(0.5) * yy) % 20) - 10) < 4) * 3000 + 500).astype(np.uint16)
+        d = directionality(preprocess(lines_img, PreprocessSettings()))
+        e = fit_epsilon(d.directions_deg, d.histogram)
+        t = measure_thickness(lines_img.astype(np.float32), 0.74).summary()
+        lines += [f"epsilon {e.epsilon:.3f} angle {e.preferred_angle_deg:.1f}",
+                  f"thickness {t['mean']:.2f} um n={t['n_myotubes']}", "OK"]
         code = 0
     except Exception as exc:  # report, do not crash silently
         lines.append(f"FAILED {type(exc).__name__}: {exc}")
