@@ -133,6 +133,127 @@ def _split_by_profile(mask: np.ndarray, expected: int) -> list[list[int]]:
     return boxes
 
 
+def _all_transmitted(channels: list[tuple[str, np.ndarray]]) -> bool:
+    from chip_focus_qc.focus_images import is_transmitted
+
+    return all(is_transmitted(n) for n, _ in channels)
+
+
+def _brightfield_objects(image: np.ndarray, step: int, px: float) -> np.ndarray:
+    """Chip/tissue mask for brightfield: the chips are brighter or more textured than the
+    dark, smooth walls around them (after removing uneven illumination). Downsampled."""
+
+    from scipy import ndimage
+
+    small = np.asarray(image, dtype=np.float32)[::step, ::step]
+    big = 120.0 / px
+    m = ndimage.gaussian_filter(small, 10.0 / px)
+    m = m - ndimage.gaussian_filter(m, big)
+    tex = ndimage.gaussian_filter(ndimage.gaussian_gradient_magnitude(small, 1.0), 10.0 / px)
+    tex = tex - ndimage.gaussian_filter(tex, big)
+    obj = (m > np.percentile(m, 40)) | (tex > np.percentile(tex, 60))
+    r = max(1, int(round(30.0 / px)))
+    obj = ndimage.binary_opening(obj, structure=np.ones((2 * r + 1, 2 * r + 1)))
+    return ndimage.binary_fill_holes(obj)
+
+
+def _narrowing(mask: np.ndarray) -> float:
+    """How much narrower the middle of the largest object is than its ends (along x):
+    max span / span in the middle third; dumbbell chips give clearly > 1."""
+
+    from scipy import ndimage
+
+    lab, n = ndimage.label(mask)
+    if n == 0:
+        return 0.0
+    sizes = ndimage.sum(mask, lab, index=np.arange(1, n + 1))
+    m = lab == (int(np.argmax(sizes)) + 1)
+    span = m.sum(axis=0).astype(np.float64)
+    cols = np.nonzero(span)[0]
+    if cols.size < 10:
+        return 0.0
+    lo, hi = int(cols[0]), int(cols[-1]) + 1
+    third = (hi - lo) // 3
+    mid = span[lo + third: hi - third]
+    if mid.size == 0 or float(np.median(mid)) <= 0:
+        return 0.0
+    ends = max(float(span[lo:lo + third].max()), float(span[hi - third:hi].max()))
+    return ends / float(np.median(mid))
+
+
+def _merge_along(boxes: list[list[int]], axis: int, gap: float) -> list[list[int]]:
+    """Merge pieces of one chip that were cut apart (overlapping or nearly touching
+    along the stacking axis)."""
+
+    k0, k1 = (0, 1) if axis == 0 else (2, 3)
+    out: list[list[int]] = []
+    for b in sorted(boxes, key=lambda b: b[k0]):
+        if out and b[k0] - out[-1][k1] < gap:
+            a = out[-1]
+            out[-1] = [min(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3])]
+        else:
+            out.append(list(b))
+    return out
+
+
+def _drop_partial(boxes: list[list[int]], axis: int, size: int) -> list[list[int]]:
+    """Drop chips cut off by the image edge (clearly shorter than the complete ones)."""
+
+    k0, k1 = (0, 1) if axis == 0 else (2, 3)
+    edge = [b[k0] <= 1 or b[k1] >= size - 1 for b in boxes]
+    full = [b[k1] - b[k0] for b, e in zip(boxes, edge) if not e]
+    if not full:
+        return boxes
+    ref = float(np.median(full))
+    return [b for b, e in zip(boxes, edge) if not e or (b[k1] - b[k0]) >= 0.7 * ref]
+
+
+def brightfield_chip_mask(image: np.ndarray, pixel_size_um: float | None, chip: "Chip") -> tuple[np.ndarray, int]:
+    """Brightfield chip mask computed on the whole image (so illumination correction has
+    context), cropped to ``chip``; returns (downsampled mask, step)."""
+
+    h, w = image.shape
+    step = max(1, int(np.ceil(max(h, w) / MAX_DIM)))
+    obj = _brightfield_objects(image, step, (pixel_size_um or 0.74) * step)
+    return obj[chip.y0 // step: -(-chip.y1 // step), chip.x0 // step: -(-chip.x1 // step)], step
+
+
+def _brightfield_chips(image: np.ndarray, px: float) -> list[list[int]]:
+    """Dumbbell-shaped chips in a brightfield image (downsampled boxes y0, y1, x0, x1).
+
+    The chip mask is cut into bands at the dark walls between them (minima of the mask
+    profile across the chip row); a band is a chip when its object is long and narrow in
+    the middle (the channel between the wells). Bands with pillars or other structures
+    are not dumbbell-shaped and are skipped."""
+
+    from scipy import ndimage, signal
+
+    obj = image
+    best: list[list[int]] = []
+    for axis in (0, 1):  # 0: chips stacked vertically (bands are rows)
+        prof = ndimage.gaussian_filter1d(obj.mean(axis=1 - axis).astype(np.float64), max(1.0, 15.0 / px))
+        valleys, _ = signal.find_peaks(-prof, prominence=0.15, distance=max(1, int(150.0 / px)))
+        edges = [0] + [int(v) for v in valleys] + [obj.shape[axis]]
+        boxes = []
+        for a, b in zip(edges[:-1], edges[1:]):
+            if (b - a) * px < 150.0:
+                continue
+            band = obj[a:b, :] if axis == 0 else obj[:, a:b].T  # chip's long axis along x
+            if _narrowing(band) < MIN_NARROWING:
+                continue
+            ys, xs = np.nonzero(band)
+            y0, y1, x0, x1 = a + int(ys.min()), a + int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+            # long and spanning most of the image across the band
+            if (x1 - x0) < 2 * (y1 - y0) or (x1 - x0) < 0.5 * band.shape[1]:
+                continue
+            boxes.append([y0, y1, x0, x1] if axis == 0 else [x0, x1, y0, y1])
+        boxes = _drop_partial(boxes, axis, obj.shape[axis])
+        boxes = _merge_along(boxes, axis, gap=60.0 / px)
+        if len(boxes) > len(best):
+            best = boxes
+    return best
+
+
 def detect_chips(
     channels: list[tuple[str, np.ndarray]],
     pixel_size_um: float | None = None,
@@ -148,6 +269,14 @@ def detect_chips(
         return whole
     step = max(1, int(np.ceil(max(h, w) / MAX_DIM)))
     px = (pixel_size_um or 0.74) * step  # um per downsampled pixel
+    if _all_transmitted(channels):
+        obj = _brightfield_objects(channels[0][1], step, px)
+        boxes = _brightfield_chips(obj, px)
+        if boxes and (not expected or len(boxes) >= expected):
+            if expected:
+                sizes = [(b[1] - b[0]) * (b[3] - b[2]) for b in boxes]
+                boxes = [boxes[i] for i in np.argsort(sizes)[::-1][:expected]]
+            return _number_chips(boxes, step, px, h, w)
     sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
     mask = sig > _otsu(sig)
     r = max(1, int(round(12.0 / px)))
@@ -174,6 +303,11 @@ def detect_chips(
             boxes = split
     if not boxes:
         return whole
+    return _number_chips(boxes, step, px, h, w)
+
+
+def _number_chips(boxes: list[list[int]], step: int, px: float, h: int, w: int) -> list[Chip]:
+    """Downsampled boxes -> full-size chips with a margin, in reading order."""
 
     # Reading order along the direction in which the chips are spread out.
     cy = np.array([(b[0] + b[1]) / 2 for b in boxes])
@@ -199,9 +333,13 @@ BRIDGE_LEVEL = 0.35  # columns whose tissue height is within this fraction above
 def central_channel_box(
     channels: list[tuple[str, np.ndarray]],
     pixel_size_um: float | None = None,
+    *,
+    object_mask: tuple[np.ndarray, int] | None = None,
 ) -> tuple[int, int, int, int] | None:
     """Area of interest for orientation in one chip: the narrow channel between the two
     wells (the "bridge" of a dumbbell-shaped chip), as (x0, y0, x1, y1) in chip pixels.
+
+    ``object_mask``: (downsampled chip mask, step), e.g. from ``brightfield_chip_mask``.
 
     The tissue outline is found as in ``detect_chips``; along the chip's long axis, the
     tissue height is smallest in the channel. Returns None when the chip has no clear
@@ -213,13 +351,19 @@ def central_channel_box(
     h, w = channels[0][1].shape
     step = max(1, int(np.ceil(max(h, w) / 512)))
     px = (pixel_size_um or 0.74) * step
-    sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
-    if float(np.ptp(sig)) <= 0:
-        return None
-    mask = sig > _otsu(sig)
-    r = max(1, int(round(12.0 / px)))
-    mask = ndimage.binary_closing(mask, structure=np.ones((2 * r + 1, 2 * r + 1)), border_value=0)
-    mask = ndimage.binary_fill_holes(mask)
+    if object_mask is not None:
+        mask, step = object_mask
+        mask = np.asarray(mask, bool)
+    elif _all_transmitted(channels):
+        mask = _brightfield_objects(channels[0][1], step, px)
+    else:
+        sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
+        if float(np.ptp(sig)) <= 0:
+            return None
+        mask = sig > _otsu(sig)
+        r = max(1, int(round(12.0 / px)))
+        mask = ndimage.binary_closing(mask, structure=np.ones((2 * r + 1, 2 * r + 1)), border_value=0)
+        mask = ndimage.binary_fill_holes(mask)
     lab, n = ndimage.label(mask)
     if n == 0:
         return None

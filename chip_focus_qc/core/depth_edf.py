@@ -43,6 +43,58 @@ DETAIL_PRESETS: dict[str, tuple[float, float, float]] = {
 #: of at most this many pixels; the output is still taken from the full-resolution planes.
 FAST_MAX_PIXELS = 4_000_000
 
+#: CPU threads for per-plane work (SciPy filters release the GIL, so planes run in parallel).
+MAX_THREADS = 16
+
+
+def _threads() -> int:
+    return max(1, min(MAX_THREADS, os.cpu_count() or 1))
+
+
+def _map_planes(fn, count: int, ops, progress=None):
+    """Yield ``(z, fn(z))`` in z order. On the SciPy backend planes run in parallel threads,
+    a bounded batch at a time so memory stays at a few planes per thread."""
+
+    workers = _threads() if isinstance(ops, _NumpyOps) else 1
+    if workers <= 1 or count <= 1:
+        for z in range(count):
+            yield z, fn(z)
+            if progress is not None:
+                progress(z + 1, count)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(workers) as ex:
+        pending = {}
+        nxt = 0
+        for z in range(count):
+            while nxt < count and nxt < z + 2 * workers:
+                pending[nxt] = ex.submit(fn, nxt)
+                nxt += 1
+            yield z, pending.pop(z).result()
+            if progress is not None:
+                progress(z + 1, count)
+
+
+def _row_chunks(height: int) -> list[slice]:
+    n = min(_threads(), max(1, height // 64))
+    edges = np.linspace(0, height, n + 1).astype(int)
+    return [slice(a, b) for a, b in zip(edges[:-1], edges[1:]) if b > a]
+
+
+def _parallel_rows(fn, height: int) -> None:
+    """Run ``fn(row_slice)`` over horizontal bands in parallel (numpy releases the GIL)."""
+
+    chunks = _row_chunks(height)
+    if len(chunks) <= 1:
+        for s in chunks:
+            fn(s)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(len(chunks)) as ex:
+        list(ex.map(fn, chunks))
+
 
 @dataclass(slots=True)
 class EDFResult:
@@ -209,8 +261,11 @@ def depth_map_edf(
     device: str = "auto",
     pixel_size_um: float | None = None,
     ops=None,
+    progress=None,
 ) -> EDFResult:
-    """Fuse a [Z, Y, X] stack into one all-in-focus image (raw intensity units)."""
+    """Fuse a [Z, Y, X] stack into one all-in-focus image (raw intensity units).
+
+    ``progress(done, total)`` is called as planes are analysed."""
 
     started = time.perf_counter()
     # Kept in its own dtype (e.g. uint16): planes are converted one at a time, which halves
@@ -242,14 +297,23 @@ def depth_map_edf(
     # Pass 1 (streaming): per-pixel max focus, its z, running sum; per-plane mean focus.
     best_val = best_idx = sum_val = None
     plane_scores = np.zeros(z_count, dtype=np.float64)
-    for z in range(z_count):
+    numpy_backend = isinstance(ops, _NumpyOps)
+
+    def _focus(z: int):
         p = ops.asarray(_bin(arr[z], f))
         lap = ops.laplace(ops.gauss(p, s_noise))
-        fm = ops.gauss(lap * lap, s_window)
+        return ops.gauss(lap * lap, s_window)
+
+    for z, fm in _map_planes(_focus, z_count, ops, progress):
         plane_scores[z] = float(fm.mean())
         if best_val is None:
             best_val, sum_val = fm, fm.clone() if hasattr(fm, "clone") else fm.copy()
             best_idx = ops.zeros(fm.shape)
+        elif numpy_backend:  # in place: same result, no temporaries
+            better = fm > best_val
+            best_idx[better] = float(z)
+            np.maximum(best_val, fm, out=best_val)
+            sum_val += fm
         else:
             better = fm > best_val
             best_idx = best_idx * (~better) + better * float(z)
@@ -278,21 +342,23 @@ def depth_map_edf(
         tissue_np = _upsample(tissue_np.astype(np.float32), f, (height, width), order=0) > 0.5
         s_noise = DETAIL_PRESETS.get(detail, DETAIL_PRESETS["standard"])[0]
 
-    # Pass 2 (streaming): linear interpolation between the two nearest planes.
-    image = ops.zeros((height, width))
-    for z in range(z_count):
-        w = 1.0 - (depth - float(z)).abs() if hasattr(depth, "abs") else 1.0 - np.abs(depth - float(z))
-        w = w.clamp(min=0.0) if hasattr(w, "clamp") else np.maximum(w, 0.0)
-        image = image + ops.asarray(arr[z]) * w
+    # Pass 2: linear interpolation between the two nearest planes.
+    if numpy_backend:
+        image_np = _interpolate_planes(arr, ops.to_numpy(depth))
+    else:
+        image = ops.zeros((height, width))
+        for z in range(z_count):
+            w = 1.0 - (depth - float(z)).abs() if hasattr(depth, "abs") else 1.0 - np.abs(depth - float(z))
+            w = w.clamp(min=0.0) if hasattr(w, "clamp") else np.maximum(w, 0.0)
+            image = image + ops.asarray(arr[z]) * w
+        image_np = ops.to_numpy(image)
 
     best_plane_index = int(np.argmax(plane_scores))
     best_plane = arr[best_plane_index].astype(np.float32)
-    image_np = ops.to_numpy(image)
     depth_np = ops.to_numpy(depth)
     conf_np = np.clip(ops.to_numpy(confidence), 0.0, 1.0)
 
-    sharp_edf = _masked_sharpness(ops, image_np, tissue_np, s_noise)
-    sharp_best = _masked_sharpness(ops, best_plane, tissue_np, s_noise)
+    sharp_edf, sharp_best = _sharpness_pair(ops, image_np, best_plane, tissue_np, s_noise)
     tissue_depth = depth_np[tissue_np] if np.any(tissue_np) else depth_np.ravel()
     edge_fraction = float(np.mean((tissue_depth < 0.5) | (tissue_depth > z_count - 1.5)))
     tissue_conf = float(np.mean(conf_np[tissue_np])) if np.any(tissue_np) else float(np.mean(conf_np))
@@ -347,7 +413,7 @@ def _upsample(a: np.ndarray, f: int, shape: tuple[int, int], order: int) -> np.n
     return up[: shape[0], : shape[1]].astype(np.float32, copy=False)
 
 
-def max_projection(stack: np.ndarray, *, device: str = "auto", ops=None) -> EDFResult:
+def max_projection(stack: np.ndarray, *, device: str = "auto", ops=None, progress=None) -> EDFResult:
     """Maximum-intensity projection (Fiji: Z Project > Max Intensity), for fluorescence.
 
     In fluorescence, and especially confocal, out-of-focus planes are dark, so the
@@ -362,14 +428,23 @@ def max_projection(stack: np.ndarray, *, device: str = "auto", ops=None) -> EDFR
         arr = arr[None]
     z_count, height, width = arr.shape
     ops = ops or select_backend(device)
-    image = arr.max(axis=0).astype(np.float32)
-    depth = arr.argmax(axis=0).astype(np.float32)
+    image = np.empty((height, width), np.float32)
+    depth = np.empty((height, width), np.float32)
+
+    def _band(s: slice) -> None:
+        part = arr[:, s]
+        image[s] = part.max(axis=0)
+        depth[s] = part.argmax(axis=0)
+
+    _parallel_rows(_band, height)
     f = max(1, int(math.ceil(math.sqrt(height * width / 1_000_000))))
-    scores = []
-    for z in range(z_count):
+
+    def _score(z: int) -> float:
         p = ops.asarray(_bin(arr[z], f))
         lap = ops.laplace(ops.gauss(p, 1.0))
-        scores.append(float((lap * lap).mean()))
+        return float((lap * lap).mean())
+
+    scores = [s for _, s in _map_planes(_score, z_count, ops, progress)]
     best_plane_index = int(np.argmax(scores))
     best_plane = arr[best_plane_index].astype(np.float32)
     # Signal pixels: clearly brighter than the background (Otsu on a subsample).
@@ -379,14 +454,45 @@ def max_projection(stack: np.ndarray, *, device: str = "auto", ops=None) -> EDFR
     signal = image > _otsu(sub.ravel()) if np.ptp(sub) > 0 else np.ones_like(image, bool)
     tissue_depth = depth[signal] if np.any(signal) else depth.ravel()
     edge = float(np.mean((tissue_depth < 0.5) | (tissue_depth > z_count - 1.5))) if z_count > 1 else 0.0
-    sharp_mip = _masked_sharpness(ops, image, signal, 1.0)
-    sharp_best = _masked_sharpness(ops, best_plane, signal, 1.0)
+    sharp_mip, sharp_best = _sharpness_pair(ops, image, best_plane, signal, 1.0)
     return EDFResult(
         image=image, depth=depth, confidence=np.ones((height, width), np.float32),
         best_plane_index=best_plane_index, best_plane=best_plane, tissue_mask=signal,
         sharpness_edf=sharp_mip, sharpness_best_plane=sharp_best, edge_depth_fraction=edge,
         tissue_confidence=1.0, backend=ops.name, runtime_seconds=time.perf_counter() - started,
     )
+
+
+def _interpolate_planes(arr: np.ndarray, depth: np.ndarray) -> np.ndarray:
+    """Each pixel from the two planes around its (fractional) depth, linearly weighted;
+    identical to summing all planes with tent weights, but reads only two of them."""
+
+    z_count, height, width = arr.shape
+    out = np.empty((height, width), np.float32)
+    cols = np.arange(width)
+
+    def _band(s: slice) -> None:
+        d = depth[s]
+        i0 = np.clip(np.floor(d).astype(np.intp), 0, z_count - 2)
+        fr = d - i0
+        rows = np.arange(s.start, s.stop)[:, None]
+        v0 = arr[i0, rows, cols].astype(np.float32)
+        v1 = arr[i0 + 1, rows, cols].astype(np.float32)
+        out[s] = v0 + (v1 - v0) * fr
+
+    _parallel_rows(_band, height)
+    return out
+
+
+def _sharpness_pair(ops, a: np.ndarray, b: np.ndarray, mask: np.ndarray, s_noise: float) -> tuple[float, float]:
+    if not isinstance(ops, _NumpyOps):
+        return _masked_sharpness(ops, a, mask, s_noise), _masked_sharpness(ops, b, mask, s_noise)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(2) as ex:
+        fa = ex.submit(_masked_sharpness, ops, a, mask, s_noise)
+        fb = ex.submit(_masked_sharpness, ops, b, mask, s_noise)
+        return fa.result(), fb.result()
 
 
 def _masked_sharpness(ops, image: np.ndarray, mask: np.ndarray, s_noise: float) -> float:

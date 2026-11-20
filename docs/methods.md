@@ -5,7 +5,7 @@ Draft text for the Materials and Methods section. Fill in the bracketed items.
 ## Image processing and quantification of myotube alignment and thickness
 
 Z-stacks were acquired on a Nikon [microscope, objective, z-step] and processed with
-custom Python software (Microscopy-Focus-QC v0.4.0, available [on request / at URL]).
+custom Python software (Microscopy-Focus-QC v0.4.1, available [on request / at URL]).
 Fluorescence z-stacks were combined by maximum-intensity projection. Brightfield
 all-in-focus images were generated from each z-stack by per-pixel depth selection:
 for every pixel and z-plane, a local focus measure (energy of the Laplacian of the

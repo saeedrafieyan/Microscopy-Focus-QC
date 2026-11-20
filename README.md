@@ -97,6 +97,9 @@ multi-page stacks, z-stacks). To measure:
    since the program was started, with its charts. **Open in new window** (or double-click
    a row) keeps a chart open, so several images can be compared side by side.
 
+Thickness is designed for fluorescence (myosin) images. In **Settings…**, untick
+**Also on brightfield-only images** to skip it for images that have only brightfield.
+
 **Settings…** lets you switch the steps before Directionality on or off and change
 their parameters: Bandpass (40 / 3 px), Equalize histogram, then 8-bit and Directionality
 (always on). It also sets which channel is measured (automatic = myosin/FITC). The steps
@@ -130,7 +133,7 @@ python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 
 Add `--detail maximum` for finer structures, `--device cpu` to avoid the graphics card.
 Add `--measure --chips 3` to also split chips and measure ε and thickness
-(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--channel FITC`,
+(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--no-thickness-brightfield`, `--channel FITC`,
 `--epsilon-area whole` adjust it). `--fluorescence edf` uses the sharpest-plane method for
 fluorescence too.
 

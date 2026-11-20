@@ -188,3 +188,19 @@ def test_cli_measure(tmp_path):
                  "--measure", "--chips", "3", "--no-thickness"]) == 0
     eps = load_table(tmp_path / "out", "epsilon_summary.csv")
     assert len(eps) == 3
+
+
+def test_thickness_on_brightfield_is_optional(tmp_path):
+    from chip_focus_qc.analysis.pipeline import analyze_image
+
+    img = _lines(300, 300, 20, period=int(2.4 * 10 / PX), width_um=10, seed=1) * 3000 + 300
+    rows = {}
+    for on in (True, False):
+        settings = AnalysisSettings(enabled=True, split_chips=False, orientation=False,
+                                    thickness_brightfield=on)
+        res = analyze_image(file_name="bf.tif", base=f"bf{on}", field_label="", channels=[("DIASCOPIC", img)],
+                            pixel_size_um=PX, source_dtype="uint16", out_dir=tmp_path / str(on),
+                            settings=settings)
+        rows[on] = res["thickness_rows"]
+    assert rows[True] and not rows[False]
+    assert AnalysisSettings.from_dict({}).thickness_brightfield  # on by default

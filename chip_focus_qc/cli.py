@@ -104,6 +104,8 @@ def build_parser() -> argparse.ArgumentParser:
     focus.add_argument("--bandpass-small", type=float, default=3.0)
     focus.add_argument("--no-equalize", action="store_true")
     focus.add_argument("--no-thickness", action="store_true")
+    focus.add_argument("--no-thickness-brightfield", action="store_true",
+                       help="Skip thickness on images that have only brightfield.")
     focus.add_argument("--no-orientation", action="store_true")
     focus.add_argument("--include-nikon-focused", action="store_true",
                        help="Also use Nikon 'Focused EDF' files (as-is) instead of skipping them.")
@@ -201,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         analysis = AnalysisSettings(
             enabled=args.measure, split_chips=not args.no_split, expected_chips=args.chips,
             orientation=not args.no_orientation, thickness=not args.no_thickness,
+            thickness_brightfield=not args.no_thickness_brightfield,
             orientation_area=args.epsilon_area,
             analysis_channel=args.channel,
             preprocess=PreprocessSettings(

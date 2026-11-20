@@ -47,6 +47,14 @@ class AnalysisDialog(QDialog):
         self.thickness = QCheckBox("Myotube thickness (µm)")
         self.thickness.setChecked(s.thickness)
         f.addRow(self.thickness)
+        self.thickness_bf = QCheckBox("   Also on brightfield-only images")
+        self.thickness_bf.setChecked(s.thickness_brightfield)
+        self.thickness_bf.setToolTip("Thickness is designed for fluorescence (myosin) images. On brightfield "
+                                     "images it may count many objects that are not myotubes.\n"
+                                     "Untick to skip thickness when an image has only brightfield.")
+        f.addRow(self.thickness_bf)
+        self.thickness.toggled.connect(self.thickness_bf.setEnabled)
+        self.thickness_bf.setEnabled(s.thickness)
         self.channel = QComboBox()
         self.channel.addItem("Automatic (myosin / FITC)", "auto")
         for name in channels:
@@ -104,6 +112,7 @@ class AnalysisDialog(QDialog):
             enabled=current.enabled, split_chips=self.split.isChecked(),
             expected_chips=current.expected_chips, orientation=self.orientation.isChecked(),
             orientation_area=self.area.currentData(),
-            thickness=self.thickness.isChecked(), analysis_channel=self.channel.currentData(),
+            thickness=self.thickness.isChecked(), thickness_brightfield=self.thickness_bf.isChecked(),
+            analysis_channel=self.channel.currentData(),
             preprocess=pre,
         )

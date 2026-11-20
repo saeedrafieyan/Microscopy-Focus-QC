@@ -20,7 +20,9 @@ from pathlib import Path
 
 import numpy as np
 
-from chip_focus_qc.analysis.chips import Chip, central_channel_box, chip_overlay, detect_chips
+from chip_focus_qc.analysis.chips import (
+    Chip, _all_transmitted, brightfield_chip_mask, central_channel_box, chip_overlay, detect_chips,
+)
 from chip_focus_qc.analysis.directionality import directionality
 from chip_focus_qc.analysis.epsilon import codf_kernel, fit_epsilon
 from chip_focus_qc.analysis.preprocess import PreprocessSettings, preprocess
@@ -42,6 +44,7 @@ class AnalysisSettings:
     orientation: bool = True
     orientation_area: str = "channel"
     thickness: bool = True
+    thickness_brightfield: bool = True  # also on brightfield-only images (method made for fluorescence)
     analysis_channel: str = "auto"  # "auto" = myosin/FITC channel
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
 
@@ -152,10 +155,11 @@ def analyze_image(
     out_dir: Path,
     settings: AnalysisSettings,
     areas: list | None = None,
+    progress=None,
 ) -> dict:
     """Run chip splitting + measurements. Returns rows for the tables and a short
     human-readable text for the summary. ``areas``: hand-drawn orientation areas
-    (full-image pixels) for this image."""
+    (full-image pixels) for this image. ``progress(fraction, text)`` reports each chip."""
 
     from chip_focus_qc.focus_images import (
         DETAILS_DIR, _display_range, _safe, _save_png, _save_tiff, _to_unit, is_transmitted, make_composite,
@@ -179,7 +183,9 @@ def analyze_image(
     curves = []
     thick_canvas = None
 
-    for chip in chips:
+    for k, chip in enumerate(chips):
+        if progress is not None:
+            progress(k / max(1, len(chips)), f"measuring chip {k + 1} of {len(chips)}")
         tag = f"{base}_chip{chip.index}" if settings.split_chips else base
         files = {}
         crops = [(name, chip.crop(img)) for name, img in channels]
@@ -206,7 +212,9 @@ def analyze_image(
                 auto = None
                 if settings.orientation_area == "channel":
                     try:
-                        auto = central_channel_box(crops, pixel_size_um)
+                        bf_mask = (brightfield_chip_mask(channels[0][1], pixel_size_um, chip)
+                                   if _all_transmitted(channels) else None)
+                        auto = central_channel_box(crops, pixel_size_um, object_mask=bf_mask)
                     except Exception as exc:  # fall back to the whole chip
                         LOGGER.warning("Central channel not found for %s chip %s: %s", file_name, chip.index, exc)
                 (ax0, ay0, ax1, ay1), source = _area_for_chip(chip, areas, auto)
@@ -250,7 +258,10 @@ def analyze_image(
                                  "Note": f"failed: {exc}"})
                 parts.append("\u03b5 failed")
 
-        if settings.thickness:
+        skip_bf = (settings.thickness and not settings.thickness_brightfield and is_transmitted(target))
+        if skip_bf:
+            parts.append("thickness skipped (brightfield)")
+        if settings.thickness and not skip_bf:
             try:
                 t = measure_thickness(img, pixel_size_um)
                 s = t.summary()

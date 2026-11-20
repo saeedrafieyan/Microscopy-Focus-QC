@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -275,41 +276,61 @@ def output_dir_for(output_root: Path) -> Path:
 
 
 def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None,
-                  fluorescence: str = "max", areas: dict | None = None) -> dict:
+                  fluorescence: str = "max", areas: dict | None = None, progress=None) -> dict:
+    """``progress(fraction, text)`` reports progress within this field (0..1)."""
+
     started = time.perf_counter()
     details = out_dir / DETAILS_DIR
     base = _safe(field.base_name)
+    measuring = analysis is not None and analysis.enabled
+    focus_share = 0.75 if measuring else 0.92
+    n_ch = max(1, len(field.channel_names))
+
+    def _report(fraction: float, text: str) -> None:
+        if progress is not None:
+            progress(min(1.0, max(0.0, fraction)), text)
+
     per_channel = []
     for c, name in enumerate(field.channel_names):
-        stack = field.load_channel(c)
+        lo = focus_share * c / n_ch
+        span = focus_share / n_ch
+        _report(lo, f"{name}: reading planes")
+        stack = field.load_channel(
+            c, progress=lambda d, t, lo=lo, span=span, name=name: _report(
+                lo + 0.4 * span * d / max(t, 1), f"{name}: reading plane {d} of {t}"))
+        plane_cb = (lambda d, t, lo=lo, span=span, name=name: _report(
+            lo + span * (0.4 + 0.6 * d / max(t, 1)), f"{name}: focusing plane {d} of {t}"))
         if fluorescence == "max" and not is_transmitted(name) and stack.shape[0] > 1:
-            r = max_projection(stack, ops=ops)
+            r = max_projection(stack, ops=ops, progress=plane_cb)
             v = judge_projection(r, stack.shape[0])
         else:
-            r = depth_map_edf(stack, detail=detail, pixel_size_um=field.pixel_size_um, ops=ops)
+            r = depth_map_edf(stack, detail=detail, pixel_size_um=field.pixel_size_um, ops=ops,
+                              progress=plane_cb)
             v = judge(r, stack.shape[0])
         final = r.image if v.use_edf else r.best_plane
         per_channel.append((name, r, v, final, stack.shape[0]))
         del stack
 
+    _report(focus_share, "saving images")
     channel_pngs, channel_tifs, best_pngs, depth_pngs = {}, {}, {}, {}
     comp_final, comp_best = [], []
+    jobs = []  # file writing runs in parallel (compression releases the GIL)
     for name, r, v, final, num_z in per_channel:
         tag = f"{base}_{_safe(name)}"
         transmitted = is_transmitted(name)
         rng = _display_range(final, transmitted)
         tif = out_dir / f"{tag}.tif"
         png = out_dir / f"{tag}.png"
-        _save_tiff(final, tif, field.source_dtype, field.pixel_size_um)
-        _save_png(_to_unit(final, *rng), png)
+        jobs.append((_save_tiff, final, tif, field.source_dtype, field.pixel_size_um))
+        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path), final, rng, png))
         channel_tifs[name], channel_pngs[name] = str(tif), str(png)
         # Same display range for the best plane so before/after is a fair comparison.
         best_png = details / f"{tag}_best_plane.png"
-        _save_png(_to_unit(r.best_plane, *rng), best_png)
+        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path), r.best_plane, rng, best_png))
         best_pngs[name] = str(best_png)
         if num_z > 1:
             dp = details / f"{tag}_depth.png"
-            _depth_png(r.depth, num_z, dp)
+            jobs.append((_depth_png, r.depth, num_z, dp))
             depth_pngs[name] = str(dp)
         comp_final.append((name, final, rng))
         comp_best.append((name, r.best_plane, rng))
@@ -317,12 +338,16 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     composite_png = best_composite_png = composite_tif = ""
     if len(per_channel) > 1:
         ctif = out_dir / f"{base}_composite.tif"
-        if save_composite_tiff([(n, f) for n, f, _ in comp_final], ctif, field.source_dtype, field.pixel_size_um):
+        if any(not is_transmitted(n) for n, _, _ in comp_final):
             composite_tif = str(ctif)
+            jobs.append((save_composite_tiff, [(n, f) for n, f, _ in comp_final], ctif, field.source_dtype,
+                         field.pixel_size_um))
         composite_png = str(out_dir / f"{base}_composite.png")
-        _save_png(make_composite(comp_final), Path(composite_png))
+        jobs.append((lambda items, path: _save_png(make_composite(items), path), comp_final, Path(composite_png)))
         best_composite_png = str(details / f"{base}_composite_best_plane.png")
-        _save_png(make_composite(comp_best), Path(best_composite_png))
+        jobs.append((lambda items, path: _save_png(make_composite(items), path), comp_best,
+                     Path(best_composite_png)))
+    _run_jobs(jobs)
 
     # Field verdict = the worst channel verdict; the note names that channel if needed.
     worst = max(per_channel, key=lambda x: QUALITY_ORDER.get(x[2].quality, 0))
@@ -341,11 +366,13 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     if analysis is not None and analysis.enabled:
         from chip_focus_qc.analysis.pipeline import analyze_image
 
+        _report(focus_share + 0.03, "measuring")
         res = analyze_image(
             file_name=field.file_path.name, base=base, field_label=field_text,
             channels=[(name, final) for name, _, _, final, _ in per_channel],
             pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
             out_dir=out_dir, settings=analysis, areas=areas,
+            progress=lambda f, t: _report(focus_share + 0.03 + (0.97 - focus_share) * f, t),
         )
         extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
                  "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
@@ -381,6 +408,21 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     }
 
 
+def _run_jobs(jobs: list[tuple]) -> None:
+    """Run ``(fn, *args)`` jobs on a few threads; the first error is raised."""
+
+    if len(jobs) <= 1:
+        for fn, *args in jobs:
+            fn(*args)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(min(8, len(jobs), os.cpu_count() or 1)) as ex:
+        futures = [ex.submit(fn, *args) for fn, *args in jobs]
+        for fut in futures:
+            fut.result()
+
+
 def iter_fields(path: Path):
     """Fields of an ND2 or TIFF file."""
 
@@ -390,13 +432,22 @@ def iter_fields(path: Path):
 
 
 def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None, analysis=None,
-                 fluorescence: str = "max") -> list[dict]:
+                 fluorescence: str = "max", progress=None) -> list[dict]:
+    """``progress(fraction, text)``: progress within the current field (fields are not counted
+    in advance, so multi-position files restart the fraction per field)."""
+
     ops = ops or select_backend("auto")
     out_dir.mkdir(parents=True, exist_ok=True)
     areas = load_areas(out_dir.parent) if analysis is not None and analysis.enabled else {}
-    return [process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis, fluorescence=fluorescence,
-                          areas=areas.get(_safe(f.base_name)))
-            for f in iter_fields(Path(path))]
+    rows = []
+    for f in iter_fields(Path(path)):
+        prefix = f"{f.base_name}" if (f.multi_position or f.multi_time) else ""
+        cb = None
+        if progress is not None:
+            cb = (lambda fr, text, prefix=prefix: progress(fr, f"{prefix}: {text}" if prefix else text))
+        rows.append(process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis,
+                                  fluorescence=fluorescence, areas=areas.get(_safe(f.base_name)), progress=cb))
+    return rows
 
 
 # --------------------------------------------------------------------------- areas of interest
@@ -648,6 +699,7 @@ def run_focus_images(
     analysis=None,
     skip_already_focused: bool = True,
     fluorescence: str = "max",
+    on_progress=None,
 ) -> pd.DataFrame:
     """Make focused images for ``files`` (ND2 or TIFF), optionally followed by analysis
     (chip splitting, epsilon, myotube thickness; see ``analysis.pipeline``).
@@ -657,6 +709,7 @@ def run_focus_images(
 
     ``on_file_done(rows, file_name, index, total)`` is called after each file;
     ``should_stop()`` lets the GUI cancel between files.
+    ``on_progress(fraction, text)`` reports overall progress (0..1) while a file is worked on.
     """
 
     out_dir = output_dir_for(output_root)
@@ -672,9 +725,16 @@ def run_focus_images(
     for i, path in enumerate(todo, start=1):
         if should_stop is not None and should_stop():
             break
+        cb = None
+        if on_progress is not None:
+            def cb(fr, text, i=i, n=len(todo), name=path.name):
+                try:
+                    on_progress((i - 1 + fr) / n, f"File {i} of {n} ({name}): {text}")
+                except Exception:
+                    LOGGER.exception("on_progress callback failed")
         try:
             file_rows = process_file(path, out_dir, detail=detail, ops=ops, analysis=analysis,
-                                     fluorescence=fluorescence)
+                                     fluorescence=fluorescence, progress=cb)
         except Exception as exc:  # a damaged file must never stop the batch
             LOGGER.warning("Could not process %s: %s", path, exc)
             file_rows = [error_row(path, f"{type(exc).__name__}: {exc}")]
@@ -689,6 +749,8 @@ def run_focus_images(
             except Exception:
                 LOGGER.exception("on_file_done callback failed for %s", path.name)
     if analysis is not None and analysis.enabled:
+        if on_progress is not None and todo:
+            on_progress(1.0, "Writing Measurements.xlsx")
         names = {Path(p).name for p in done}
         for name, trows in tables.items():
             _write_table(output_root, name, trows, names)

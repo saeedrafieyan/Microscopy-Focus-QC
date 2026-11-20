@@ -79,11 +79,13 @@ THICKNESS_VIEW = "Thickness"
 #: views whose PNG is not at full image resolution (areas cannot be drawn / shown on them)
 REDUCED_VIEWS = (CHIPS_VIEW, DIRECTIONALITY_VIEW)
 IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff")
+PROGRESS_STEPS = 1000
 CHIP_CHOICES = [("Automatic", None), ("1 (no splitting)", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6)]
 
 
 class FocusWorker(QObject):
     file_done = Signal(object, str, int, int)
+    progress = Signal(float, str)
     finished = Signal(object)
     failed = Signal(str)
 
@@ -97,6 +99,14 @@ class FocusWorker(QObject):
     def stop(self) -> None:
         self._stop = True
 
+    def _progress(self, fraction: float, text: str) -> None:
+        # Throttled: per-plane updates arrive faster than anyone can read them.
+        now = time.monotonic()
+        if fraction < 1.0 and now - getattr(self, "_last_emit", 0.0) < 0.15:
+            return
+        self._last_emit = now
+        self.progress.emit(float(fraction), text)
+
     def run(self) -> None:
         try:
             table = run_focus_images(
@@ -105,6 +115,7 @@ class FocusWorker(QObject):
                 should_stop=lambda: self._stop, analysis=self.analysis,
                 # The window decides which Nikon-focused files to include (only ticked ones).
                 skip_already_focused=False, fluorescence=self.fluorescence,
+                on_progress=self._progress,
             )
             self.finished.emit(table)
         except Exception as exc:  # surfaced to the user, never a silent freeze
@@ -572,8 +583,9 @@ class SimpleWindow(QMainWindow):
         self.stop_button.setVisible(True)
         self.stop_button.setEnabled(True)
         self.progress.setVisible(True)
-        self.progress.setRange(0, len(files))
+        self.progress.setRange(0, PROGRESS_STEPS)
         self.progress.setValue(0)
+        self.progress.setFormat("%p%")
         self.status_label.setText(f"Working on {len(files)} file(s)… results appear as each one finishes.")
         self._run_started = time.monotonic()
 
@@ -583,6 +595,7 @@ class SimpleWindow(QMainWindow):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.file_done.connect(self._on_file_done)
+        self._worker.progress.connect(self._on_progress)
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._thread.quit)
@@ -596,8 +609,17 @@ class SimpleWindow(QMainWindow):
             self.stop_button.setEnabled(False)
             self.status_label.setText("Stopping after the current file…")
 
+    def _on_progress(self, fraction: float, text: str) -> None:
+        self.progress.setValue(int(round(fraction * PROGRESS_STEPS)))
+        elapsed = time.monotonic() - getattr(self, "_run_started", time.monotonic())
+        eta = ""
+        if 0.05 < fraction < 1.0 and elapsed > 10:
+            left = elapsed * (1.0 - fraction) / fraction
+            eta = f"  ·  about {left / 60:.0f} min left" if left >= 90 else f"  ·  about {left:.0f} s left"
+        self.status_label.setText(f"{text}{eta}")
+
     def _on_file_done(self, rows: list, name: str, i: int, total: int) -> None:
-        self.progress.setValue(i)
+        self.progress.setValue(int(round(PROGRESS_STEPS * i / max(total, 1))))
         if any(r.get("Analysis") for r in rows):
             self._session_files.add(rows[0]["File"])
         self.status_label.setText(f"Finished {i} of {total}: {name}")

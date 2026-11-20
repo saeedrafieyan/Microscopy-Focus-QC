@@ -15,7 +15,7 @@ from chip_focus_qc.focus_images import (
     EPSILON_TABLE, EXCEL_NAME, THICKNESS_TABLE, load_summary, load_table, output_dir_for,
 )
 from chip_focus_qc.gui.qt_compat import (
-    QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSplitter, Qt,
+    QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSplitter, QStyleFactory, Qt,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from chip_focus_qc.gui.widgets import ImageView
@@ -96,6 +96,11 @@ class SessionResultsWindow(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        # Windows 11 style draws its selection marker on every cell of a row; Fusion does not.
+        fusion = QStyleFactory.create("Fusion")
+        if fusion is not None:
+            self._table_style = fusion  # keep a reference: the widget does not own it
+            self.table.setStyle(fusion)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._show_selected)
         self.table.cellDoubleClicked.connect(lambda *_: self._open_in_window())

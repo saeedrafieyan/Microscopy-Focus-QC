@@ -102,7 +102,14 @@ class ND2Field:
     num_positions: int = 1
     _loader: Any = None
 
-    def load_channel(self, c: int) -> np.ndarray:
+    def load_channel(self, c: int, progress=None) -> np.ndarray:
+        """``progress(done, total)`` is called per plane read (when the loader supports it)."""
+
+        if progress is not None:
+            import inspect
+
+            if "progress" in inspect.signature(self._loader).parameters:
+                return self._loader(c, progress=progress)
         return self._loader(c)
 
     @property
@@ -160,7 +167,7 @@ def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
                 for extra_values in product(*[range(sizes[a]) for a in extra_axes]):
                     extra = dict(zip(extra_axes, extra_values))
 
-                    def _load(c: int, t=t, p=p, extra=extra) -> np.ndarray:
+                    def _load(c: int, progress=None, t=t, p=p, extra=extra) -> np.ndarray:
                         planes = []
                         for z in range(n_z):
                             selector: list[Any] = []
@@ -183,6 +190,8 @@ def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
                             while plane.ndim > 2:  # RGB 'S' axis -> luminance
                                 plane = plane.mean(axis=-1 if plane.shape[-1] <= 4 else 0, dtype=np.float32)
                             planes.append(plane)
+                            if progress is not None:
+                                progress(z + 1, n_z)
                         # Native dtype (uint16): half the memory of float32 for large stacks.
                         return np.stack(planes, axis=0)
 

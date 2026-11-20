@@ -11,7 +11,7 @@ _os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 PROJECT_NAME = "Microscopy-Focus-QC"
 
 #: Software version stamped into outputs (CSV, manifest, reports) for traceability.
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 # Imported after the constants above so submodules can do ``from chip_focus_qc
 # import PROJECT_NAME`` during package initialization without a circular import.

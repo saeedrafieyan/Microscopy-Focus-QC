@@ -187,25 +187,38 @@ def measure_thickness(image: np.ndarray, pixel_size_um: float | None, *, min_len
 
     # Each segment's own half-maximum: half of the median brightness along its centre line.
     idx = np.arange(1, n + 1)
-    ridge = np.asarray(ndimage.median(sig, lab, idx), dtype=np.float64)
+    # Centre-line pixels grouped by segment in one pass (not one full-image scan per segment).
+    ly, lx = np.nonzero(lab)
+    lv = lab[ly, lx]
+    vals = sig[ly, lx].astype(np.float64)
+    order = np.lexsort((vals, lv))  # by segment, then by brightness
+    ly, lx, lv, vals = ly[order], lx[order], lv[order], vals[order]
+    starts = np.searchsorted(lv, idx, side="left")
+    ends = np.searchsorted(lv, idx, side="right")
+    cnts = ends - starts
+    ridge = np.zeros(n, np.float64)
+    ok = cnts > 0
+    lo_i, hi_i = starts + (cnts - 1) // 2, starts + cnts // 2
+    ridge[ok] = 0.5 * (vals[lo_i[ok]] + vals[hi_i[ok]])
     thr = np.concatenate([[np.inf], 0.5 * ridge])
     # Every pixel near a myotube is compared with the threshold of its nearest segment.
     reach = max(2, int(round(LOCAL_PEAK_UM / um)))
-    _, (iy, ix) = ndimage.distance_transform_edt(lab == 0, return_indices=True)
+    dist_to_line, (iy, ix) = ndimage.distance_transform_edt(lab == 0, return_indices=True)
     owner = lab[iy, ix]
-    dist_to_line = np.hypot(iy - np.indices(lab.shape)[0], ix - np.indices(lab.shape)[1])
+    del iy, ix
     mask = (dist_to_line <= reach) & (sig > thr[owner])
+    del owner, dist_to_line
     mask |= lab > 0
     dist = ndimage.distance_transform_edt(mask)
 
     segments = []
     out_labels = np.zeros(lab.shape, np.int32)
     min_len_px = min_length_um / um
-    counts = ndimage.sum(pieces, lab, idx)
-    for k, cnt in zip(idx, counts):
+    for k, s0, s1 in zip(idx, starts, ends):
+        cnt = s1 - s0
         if cnt < min_len_px:
             continue
-        ys, xs = np.nonzero(lab == k)
+        ys, xs = ly[s0:s1], lx[s0:s1]
         d = dist[ys, xs]
         width_px = np.median(2.0 * d - 0.5)
         if width_px <= 0:
