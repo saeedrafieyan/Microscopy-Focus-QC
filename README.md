@@ -36,7 +36,8 @@ python -m chip_focus_qc.gui
 pick the folder with your `.nd2` files. The program remembers it next time.
 
 **3. Tick the files** you want (or none, to be offered *all* files), keep
-*Detail* on **Standard (recommended)**, and press **Make focused images**.
+*Detail* on **Standard (recommended)** and *Fluorescence* on **Brightest plane per pixel
+(max projection)**, and press **Make focused images**.
 Each result appears as soon as its file is finished (usually a few seconds).
 
 **4. Look at the result.** Click a file on the left.
@@ -64,9 +65,15 @@ Each result appears as soon as its file is finished (usually a few seconds).
 | `<file>_<channel>.tif` | **Analysis** (Fiji/ImageJ, counting, measuring). 16-bit with the microscope's original intensity values and pixel size. |
 | `<file>_<channel>.png` | Viewing, slides, e-mail. |
 | `<file>_composite.png` | Colour merge of all channels. |
+| `<file>_composite.tif` | The fluorescence channels in one file (ImageJ composite: opens in Fiji in colour, original values). |
 | `summary.csv` | One line per image with the verdict and a short explanation (opens in Excel). |
 | `feedback.csv` | Your 👍/👎 ratings. |
 | `_details/` | The "best single plane" images and depth maps used for comparison. You can ignore this folder. |
+
+**Fluorescence vs brightfield.** Brightfield is combined by taking each pixel from its
+sharpest plane. Fluorescence (especially confocal) is, by default, combined like Fiji's
+*Z Project › Max Intensity*: each pixel keeps its brightest value. This avoids dark holes
+inside smooth, bright myotubes. The old method is still available under *Fluorescence*.
 
 **Measuring myotube orientation (ε) and thickness**
 
@@ -76,25 +83,40 @@ multi-page stacks, z-stacks). To measure:
 1. Tick **Also measure orientation (ε) and myotube thickness**.
 2. Set **Chips per image** (e.g. **3** if every image shows three chips). *Automatic*
    finds the separate tissue regions itself.
-3. Press **Make focused images**. Click a file, then **Chips** to check how the image
-   was split. The chips are numbered left to right (or top to bottom), and the numbers
-   match the tables.
+3. Press **Make focused images**. Click a file, then:
+   - **Chips** shows how the image was split (numbered left to right, as in the tables) and,
+     in cyan, the area where ε was measured;
+   - **Directionality** shows the histogram and ε fit of every chip;
+   - **Thickness** shows which myotubes were measured.
+4. **Area for ε.** By default ε is measured in the **central channel** of each chip (the
+   narrow part between the two wells), found automatically; if a chip has no clear
+   narrowing, the whole chip is used. To choose the area yourself, press **▭ Draw area**,
+   drag a rectangle (one per chip) and press **↻ Measure again** (the focused images are
+   reused, so this takes seconds). **Clear drawn areas** goes back to automatic.
+5. **📊 Results of this session** (top right) lists ε and thickness of every chip measured
+   since the program was started, with its charts. **Open in new window** (or double-click
+   a row) keeps a chart open, so several images can be compared side by side.
 
 **Settings…** lets you switch the steps before Directionality on or off and change
 their parameters: Bandpass (40 / 3 px), Equalize histogram, then 8-bit and Directionality
 (always on). It also sets which channel is measured (automatic = myosin/FITC). The steps
 and parameters used are recorded for every image.
 
-Results, also in `Focused images/`:
+Results, also in `Focused images/`, are collected in **`Measurements.xlsx`** (all images
+measured in this folder; re-measured images replace their old rows):
 
-| File | Contents |
+| Sheet / file | Contents |
 |------|----------|
-| `epsilon_summary.csv` | **One row per chip:** file, chip, channel, **ε**, preferred angle θ₀, fit R², Fiji-style Gaussian fit values, steps and parameters used. |
-| `myotube_thickness_summary.csv` | One row per chip: number of myotubes measured, **mean**, median, SD, min and max thickness (µm). |
-| `myotube_thickness_all.csv` | **Every measured myotube:** file, chip, myotube number, thickness and length (µm). |
-| `Chips/<file>_chip<k>_<channel>.tif` | Each chip and channel as a separate image (16-bit, original values, pixel size). |
-| `_details/directionality/` | Per chip: the full Directionality histogram (CSV) and a plot of the histogram with the ε fit. |
+| **Epsilon** | **One row per chip:** file, chip, channel, **ε**, preferred angle θ₀, fit R², Fiji-style Gaussian fit values, the area used (automatic channel / drawn / whole chip), steps and parameters. |
+| **Thickness per chip** | Number of myotubes measured, **mean**, median, SD, min and max thickness (µm). |
+| **Thickness all myotubes** | **Every measured myotube:** file, chip, myotube number, thickness and length (µm). |
+| **Directionality histograms** | The full histogram (90 directions) and the ε fit of every chip, one column pair per chip. |
+| `Chips/<file>_chip<k>_<channel>.tif` | Each chip and channel as a separate image (16-bit, original values, pixel size), plus `..._chip<k>_composite.tif`. |
+| `_details/directionality/` | Per chip: a plot of the histogram with the ε fit, and `..._directionality_input.tif`, the exact 8-bit image given to Directionality (open it in Fiji and run Directionality to compare). |
 | `_details/thickness/` | Per chip: an image showing which myotubes were measured (outlines green, centre lines magenta). |
+
+If `Measurements.xlsx` is open in Excel while images are processed, a time-stamped copy
+is written instead.
 
 ε comes from the corrected CODF fit (preferred angle θ₀ fitted together with ε, amplitude
 fixed by normalisation). It reproduces the corrected Excel workbook exactly. The text for
@@ -108,7 +130,9 @@ python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 
 Add `--detail maximum` for finer structures, `--device cpu` to avoid the graphics card.
 Add `--measure --chips 3` to also split chips and measure ε and thickness
-(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--channel FITC` adjust it).
+(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--channel FITC`,
+`--epsilon-area whole` adjust it). `--fluorescence edf` uses the sharpest-plane method for
+fluorescence too.
 
 **How good is it?** On the Nikon EDF documents in `newpics/`
 (`scripts/compare_with_nikon.py`), our images reach on average **0.94 of the Nikon

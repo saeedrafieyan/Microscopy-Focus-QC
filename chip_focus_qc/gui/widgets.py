@@ -7,7 +7,9 @@ from chip_focus_qc.gui.qt_compat import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QColor,
     QGraphicsPixmapItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
     QGroupBox,
@@ -17,7 +19,9 @@ from chip_focus_qc.gui.qt_compat import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QPen,
     QPixmap,
+    QRectF,
     Qt,
 )
 
@@ -26,7 +30,11 @@ from chip_focus_qc.labels import REVIEW_LABELS
 
 
 class ImageView(QGraphicsView):
-    """Zoomable and pannable image view for previews and heatmaps."""
+    """Zoomable and pannable image view for previews and heatmaps.
+
+    Optional draw mode: the user drags a rectangle; ``on_rect_drawn(x0, y0, x1, y1)`` is
+    called with image-pixel coordinates. ``set_boxes`` shows persistent boxes.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -37,6 +45,11 @@ class ImageView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._draw_mode = False
+        self._drag_start = None
+        self._rubber = None
+        self._box_items: list = []
+        self.on_rect_drawn = None
 
     def load_image(self, path: Path, keep_view: bool = False) -> None:
         """Show an image. ``keep_view`` keeps zoom/position when the new image has the
@@ -53,11 +66,70 @@ class ImageView(QGraphicsView):
         if not same_size:
             self.reset_view()
 
+    def image_size(self) -> tuple[int, int]:
+        pm = self._pixmap_item.pixmap()
+        return (0, 0) if pm.isNull() else (pm.width(), pm.height())
+
     def clear_image(self, message: str = "No image") -> None:
         self._scene.clear()
+        self._box_items = []
+        self._rubber = None
         self._pixmap_item = QGraphicsPixmapItem()
         self._scene.addItem(self._pixmap_item)
         self._scene.addText(message)
+
+    # -- boxes / drawing
+    def set_boxes(self, boxes: list, color: str = "#00e6ff") -> None:
+        for item in self._box_items:
+            self._scene.removeItem(item)
+        self._box_items = []
+        pen = QPen(QColor(color))
+        pen.setWidth(3)
+        pen.setCosmetic(True)
+        for x0, y0, x1, y1 in boxes or []:
+            item = QGraphicsRectItem(QRectF(x0, y0, x1 - x0, y1 - y0))
+            item.setPen(pen)
+            self._scene.addItem(item)
+            self._box_items.append(item)
+
+    def set_draw_mode(self, on: bool) -> None:
+        self._draw_mode = bool(on)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag if on else QGraphicsView.DragMode.ScrollHandDrag)
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.OpenHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._draw_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_start = self.mapToScene(event.position().toPoint())
+            pen = QPen(QColor("#ffdc00"))
+            pen.setWidth(2)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            self._rubber = QGraphicsRectItem(QRectF(self._drag_start, self._drag_start))
+            self._rubber.setPen(pen)
+            self._scene.addItem(self._rubber)
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._draw_mode and self._drag_start is not None and self._rubber is not None:
+            p = self.mapToScene(event.position().toPoint())
+            self._rubber.setRect(QRectF(self._drag_start, p).normalized())
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        if self._draw_mode and self._drag_start is not None and self._rubber is not None:
+            r = self._rubber.rect()
+            self._scene.removeItem(self._rubber)
+            self._rubber = None
+            self._drag_start = None
+            w, h = self.image_size()
+            x0, y0 = max(0, int(r.left())), max(0, int(r.top()))
+            x1, y1 = min(w, int(r.right())), min(h, int(r.bottom()))
+            if x1 - x0 >= 8 and y1 - y0 >= 8 and self.on_rect_drawn is not None:
+                self.on_rect_drawn(x0, y0, x1, y1)
+            return
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event) -> None:  # type: ignore[no-untyped-def]
         factor = 1.25 if event.angleDelta().y() > 0 else 0.8

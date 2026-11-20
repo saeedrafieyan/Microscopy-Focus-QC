@@ -5,18 +5,22 @@ Draft text for the Materials and Methods section. Fill in the bracketed items.
 ## Image processing and quantification of myotube alignment and thickness
 
 Z-stacks were acquired on a Nikon [microscope, objective, z-step] and processed with
-custom Python software (Microscopy-Focus-QC v0.3.0, available [on request / at URL]).
-All-in-focus images were generated from each z-stack by per-pixel depth selection:
+custom Python software (Microscopy-Focus-QC v0.4.0, available [on request / at URL]).
+Fluorescence z-stacks were combined by maximum-intensity projection. Brightfield
+all-in-focus images were generated from each z-stack by per-pixel depth selection:
 for every pixel and z-plane, a local focus measure (energy of the Laplacian of the
 lightly denoised image, averaged over a Gaussian neighbourhood of ~4.4 µm) was computed,
 each pixel was assigned the plane of maximal focus, the resulting depth map was smoothed
 by confidence-weighted Gaussian averaging (σ ≈ 6 µm), and output pixels were taken from
 the smoothed depth by linear interpolation between the two nearest planes, preserving the
-original 16-bit intensities. Each channel was processed independently. Images containing
+original 16-bit intensities. For large images the depth map was estimated on a 2-4x binned
+copy and interpolated back to full resolution. Each channel was processed independently. Images containing
 several chips were divided into one image per chip by detecting the separate tissue
 regions, and every chip and channel was saved as a separate file.
 
-Myotube orientation was quantified on the myosin channel of each chip using the same
+Myotube orientation was quantified on the myosin channel within the central channel of
+each chip (the narrow region between the two wells, detected automatically from the tissue
+outline [or: selected manually]) using the same
 processing chain as in Fiji/ImageJ [ref], re-implemented to reproduce the ImageJ
 algorithms: FFT bandpass filter (large structures down to 40 px, small structures up to
 3 px, autoscaling with saturation), histogram equalization (Enhance Contrast, "Equalize
@@ -30,16 +34,19 @@ the preferred direction. The amplitude A was fixed by normalisation, A = Σy/Σf
 (multiple starting angles, solution with the lowest residual sum of squares retained).
 One ε value was obtained per chip; the goodness of fit (R²) was recorded for each fit.
 
-Myotube thickness was measured on the same myosin images. After background subtraction
-(Gaussian, σ = 60 µm) and light smoothing (σ = 0.7 µm), myosin-positive regions were
-segmented with an iterative intermediate-means threshold, so that boundaries lie at half
-the local signal height. The segmented regions were skeletonised and the skeleton was
-divided at branch points into individual myotube segments; segments shorter than 15 µm
-were excluded. The local diameter along each segment was derived from the Euclidean
-distance from the centre line to the segment boundary, and the thickness of each myotube
-was taken as the median diameter along its length. For each chip, all individual
-thickness values and their mean were reported. On synthetic test images of known width
-(5–40 µm), the method recovered thickness within ±1.2 µm.
+Myotube thickness was measured on the same myosin images (whole chip). After background
+subtraction (lower envelope: 10th percentile over 60 µm, smoothed) and light smoothing
+(σ = 1 µm), myosin-positive structures were detected as pixels brighter than 30% of the
+local maximum (30 µm neighbourhood, small round bright debris excluded) and above a noise
+floor (5 robust standard deviations). The detected regions were skeletonised and the
+skeleton was divided at branch points into individual myotube segments; segments shorter
+than 15 µm were excluded. Each segment's boundary was then placed at half of its own
+median centre-line intensity (full width at half maximum), so dim and bright myotubes are
+measured alike. The local diameter was derived from the Euclidean distance from the centre
+line to this boundary, and the thickness of each myotube was taken as the median diameter
+along its length. For each chip, all individual thickness values and their mean were
+reported. On synthetic test images with myotubes 6–25 µm wide and brightness differing
+up to 7-fold, the method recovered thickness within ±1.5 µm.
 
 [Statistics: e.g. number of chips per condition, test used, significance level.]
 
@@ -54,4 +61,9 @@ thickness values and their mean were reported. On synthetic test images of known
   data, Day 10 gave 0.711 (new) versus 0.676 (old fixed-axis).
 - The Directionality step is a re-implementation of Fiji's algorithm, not Fiji itself.
   It has been checked on synthetic images, but not yet against Fiji's own output on real
-  data. Comparing a few images in Fiji before publication is recommended.
+  data. To compare, open `_details/directionality/*_directionality_input.tif` (the exact
+  8-bit image that was analysed) in Fiji and run Analyze > Directionality (Fourier
+  components, 90 bins, -90 to 90). Comparing on a different image (e.g. an RGB composite
+  or a projection made in Fiji) will give somewhat different histograms.
+- If the areas for epsilon were drawn by hand for some images, say so; the column "Area"
+  in Measurements.xlsx records it per chip.

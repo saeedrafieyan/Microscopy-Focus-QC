@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from chip_focus_qc.analysis.pipeline import AnalysisSettings
+from chip_focus_qc.analysis.pipeline import AREA_CHOICES, AnalysisSettings
 from chip_focus_qc.analysis.preprocess import PreprocessSettings
 from chip_focus_qc.gui.qt_compat import (
     QCheckBox,
@@ -34,6 +34,16 @@ class AnalysisDialog(QDialog):
         self.orientation = QCheckBox("Orientation of myotubes (Directionality → ε)")
         self.orientation.setChecked(s.orientation)
         f.addRow(self.orientation)
+        self.area = QComboBox()
+        for key, text in AREA_CHOICES.items():
+            self.area.addItem(text, key)
+        self.area.setCurrentIndex(max(0, self.area.findData(s.orientation_area)))
+        self.area.setToolTip("Where \u03b5 is measured in each chip. The central channel is the narrow part "
+                             "between the two wells;\nif a chip has no clear narrowing, the whole chip is used. "
+                             "A rectangle drawn on the image (\u25ad Draw area) always wins.")
+        f.addRow("   Area for \u03b5:", self.area)
+        self.orientation.toggled.connect(self.area.setEnabled)
+        self.area.setEnabled(s.orientation)
         self.thickness = QCheckBox("Myotube thickness (µm)")
         self.thickness.setChecked(s.thickness)
         f.addRow(self.thickness)
@@ -93,6 +103,7 @@ class AnalysisDialog(QDialog):
         return AnalysisSettings(
             enabled=current.enabled, split_chips=self.split.isChecked(),
             expected_chips=current.expected_chips, orientation=self.orientation.isChecked(),
+            orientation_area=self.area.currentData(),
             thickness=self.thickness.isChecked(), analysis_channel=self.channel.currentData(),
             preprocess=pre,
         )

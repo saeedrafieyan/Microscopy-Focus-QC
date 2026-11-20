@@ -2,12 +2,13 @@
 
 For each focused image (all channels):
   * split into chips and save every chip/channel as its own TIFF + PNG
-    (``Chips/<file>_chip<k>_<channel>.tif``), plus a numbered overlay for checking;
+    (``Chips/<file>_chip<k>_<channel>.tif``), the chip's fluorescence composite
+    (``..._composite.tif``), plus a numbered overlay for checking;
   * on the myosin channel of each chip: ImageJ preprocessing chain -> Directionality
-    histogram -> CODF fit -> epsilon, and myotube thickness.
+    histogram -> CODF fit -> epsilon, inside the orientation area (the chip's central
+    channel, a hand-drawn area, or the whole chip), and myotube thickness (whole chip).
 
-Results are rows for three tables (written by focus_images):
-  epsilon_summary.csv, myotube_thickness_summary.csv, myotube_thickness_all.csv
+Results are rows for the tables written by focus_images (Measurements.xlsx).
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from chip_focus_qc.analysis.chips import Chip, chip_overlay, detect_chips
+from chip_focus_qc.analysis.chips import Chip, central_channel_box, chip_overlay, detect_chips
 from chip_focus_qc.analysis.directionality import directionality
 from chip_focus_qc.analysis.epsilon import codf_kernel, fit_epsilon
 from chip_focus_qc.analysis.preprocess import PreprocessSettings, preprocess
@@ -28,6 +29,8 @@ from chip_focus_qc.analysis.thickness import measure_thickness, thickness_overla
 LOGGER = logging.getLogger(__name__)
 
 CHIPS_DIR = "Chips"
+#: orientation area: "channel" = central channel of each chip (automatic), "whole" = whole chip.
+AREA_CHOICES = {"channel": "Central channel of each chip (automatic)", "whole": "Whole chip"}
 MYOSIN_KEYS = ("myosin", "fitc", "gfp", "488", "green", "mhc")
 
 
@@ -37,6 +40,7 @@ class AnalysisSettings:
     split_chips: bool = True
     expected_chips: int | None = None  # None = detect automatically
     orientation: bool = True
+    orientation_area: str = "channel"
     thickness: bool = True
     analysis_channel: str = "auto"  # "auto" = myosin/FITC channel
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
@@ -95,6 +99,48 @@ def _plot_directionality(theta, hist, fit, eps_fit, path: Path, title: str) -> N
     fig.savefig(path)
 
 
+def _plot_all(curves: list[tuple[str, np.ndarray, np.ndarray, object]], path: Path, title: str) -> None:
+    """One panel per chip, for viewing all chips of an image at once."""
+
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    n = len(curves)
+    fig = Figure(figsize=(7, 2.6 * n + 0.4), dpi=100)
+    FigureCanvasAgg(fig)
+    for i, (label, theta, hist, e) in enumerate(curves, start=1):
+        ax = fig.add_subplot(n, 1, i)
+        ax.bar(theta, hist, width=1.8, color="#9ecae1")
+        k = codf_kernel(theta, e.epsilon, e.preferred_angle_deg)
+        ax.plot(theta, e.amplitude * k, color="#d62728", lw=2)
+        ax.set_xlim(-90, 90)
+        ax.set_ylabel("Amount")
+        ax.set_title(f"{label}:  \u03b5 = {e.epsilon:.3f},  \u03b8\u2080 = {e.preferred_angle_deg:.1f}\u00b0,  "
+                     f"R\u00b2 = {e.r_squared:.2f}", fontsize=10)
+        if i == n:
+            ax.set_xlabel("Direction (\u00b0)")
+    fig.suptitle(title, fontsize=10)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+
+
+def _area_for_chip(chip: Chip, areas: list | None, auto: tuple[int, int, int, int] | None):
+    """(box in chip pixels, source) for the orientation measurement of one chip."""
+
+    for b in areas or []:
+        x0, y0, x1, y1 = (int(v) for v in b)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        if chip.x0 <= cx < chip.x1 and chip.y0 <= cy < chip.y1:
+            box = (max(0, x0 - chip.x0), max(0, y0 - chip.y0),
+                   min(chip.x1, x1) - chip.x0, min(chip.y1, y1) - chip.y0)
+            if box[2] - box[0] >= 16 and box[3] - box[1] >= 16:
+                return box, "drawn by hand"
+    if auto is not None:
+        return auto, "central channel (automatic)"
+    return (0, 0, chip.x1 - chip.x0, chip.y1 - chip.y0), "whole chip"
+
+
 def analyze_image(
     *,
     file_name: str,
@@ -105,12 +151,15 @@ def analyze_image(
     source_dtype: str,
     out_dir: Path,
     settings: AnalysisSettings,
+    areas: list | None = None,
 ) -> dict:
-    """Run chip splitting + measurements. Returns rows for the three tables and a
-    short human-readable text for the summary."""
+    """Run chip splitting + measurements. Returns rows for the tables and a short
+    human-readable text for the summary. ``areas``: hand-drawn orientation areas
+    (full-image pixels) for this image."""
 
     from chip_focus_qc.focus_images import (
         DETAILS_DIR, _display_range, _safe, _save_png, _save_tiff, _to_unit, is_transmitted, make_composite,
+        save_composite_tiff,
     )
 
     details = out_dir / DETAILS_DIR
@@ -119,29 +168,30 @@ def analyze_image(
     chips = (detect_chips(channels, pixel_size_um, settings.expected_chips)
              if settings.split_chips else [Chip(1, 0, h, 0, w)])
     ranges = {n: _display_range(img, is_transmitted(n)) for n, img in channels}
-    overlay_png = ""
-    if settings.split_chips:
-        base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels])
-        overlay_png = str(details / f"{base}_chips.png")
-        _save_png(chip_overlay(base_rgb, chips) / 255.0, Path(overlay_png))
 
     target = pick_analysis_channel([n for n, _ in channels], settings.analysis_channel)
-    eps_rows, thick_rows, thick_all = [], [], []
+    eps_rows, thick_rows, thick_all, hist_rows = [], [], [], []
     chip_files: dict[str, dict[str, str]] = {}
     texts = []
     steps = settings.preprocess.describe()
     params = json.dumps(settings.preprocess.as_dict())
+    used_areas: list[tuple[int, int, int, int]] = []
+    curves = []
+    thick_canvas = None
 
     for chip in chips:
         tag = f"{base}_chip{chip.index}" if settings.split_chips else base
         files = {}
-        for name, img in channels:
-            crop = chip.crop(img)
-            if settings.split_chips:
+        crops = [(name, chip.crop(img)) for name, img in channels]
+        if settings.split_chips:
+            for name, crop in crops:
                 tif = chips_dir / f"{tag}_{_safe(name)}.tif"
                 _save_tiff(crop, tif, source_dtype, pixel_size_um)
                 _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"))
                 files[name] = str(tif)
+            comp = chips_dir / f"{tag}_composite.tif"
+            if save_composite_tiff(crops, comp, source_dtype, pixel_size_um):
+                files["Composite"] = str(comp)
         chip_files[str(chip.index)] = files
         common = {"File": file_name, "Field": field_label, "Chip": chip.index, "Channel": target or "",
                   "chip_box_xyxy": f"{chip.x0},{chip.y0},{chip.x1},{chip.y1}"}
@@ -153,16 +203,30 @@ def analyze_image(
 
         if settings.orientation:
             try:
-                pre = preprocess(img, settings.preprocess)
+                auto = None
+                if settings.orientation_area == "channel":
+                    try:
+                        auto = central_channel_box(crops, pixel_size_um)
+                    except Exception as exc:  # fall back to the whole chip
+                        LOGGER.warning("Central channel not found for %s chip %s: %s", file_name, chip.index, exc)
+                (ax0, ay0, ax1, ay1), source = _area_for_chip(chip, areas, auto)
+                used_areas.append((chip.x0 + ax0, chip.y0 + ay0, chip.x0 + ax1, chip.y0 + ay1))
+                pre = preprocess(img[ay0:ay1, ax0:ax1], settings.preprocess)
                 d = directionality(pre)
                 e = fit_epsilon(d.directions_deg, d.histogram)
-                hist_csv = details / "directionality" / f"{tag}_{_safe(target)}_directionality.csv"
-                hist_csv.parent.mkdir(parents=True, exist_ok=True)
-                table = d.table()
-                table["CODF fit"] = e.amplitude * codf_kernel(d.directions_deg, e.epsilon, e.preferred_angle_deg)
-                table.to_csv(hist_csv, index=False, encoding="utf-8-sig")
-                plot = hist_csv.with_suffix(".png")
+                ddir = details / "directionality"
+                ddir.mkdir(parents=True, exist_ok=True)
+                # The exact 8-bit image given to Directionality: open it in Fiji to compare.
+                fiji_input = ddir / f"{tag}_{_safe(target)}_directionality_input.tif"
+                _save_tiff(pre.astype(np.float32), fiji_input, "uint8", pixel_size_um)
+                fit = e.amplitude * codf_kernel(d.directions_deg, e.epsilon, e.preferred_angle_deg)
+                for th, am, ft in zip(d.directions_deg, d.histogram, fit):
+                    hist_rows.append({**{k: common[k] for k in ("File", "Field", "Chip", "Channel")},
+                                      "Direction (deg)": round(float(th), 4), "Amount": float(am),
+                                      "CODF fit": float(ft)})
+                plot = ddir / f"{tag}_{_safe(target)}_directionality.png"
                 _plot_directionality(d.directions_deg, d.histogram, None, e, plot, f"{tag} ({target})")
+                curves.append((f"Chip {chip.index}" if len(chips) > 1 else target, d.directions_deg, d.histogram, e))
                 eps_rows.append({
                     **common,
                     "Epsilon": round(e.epsilon, 5),
@@ -172,24 +236,33 @@ def analyze_image(
                     "Fiji dispersion (deg)": round(d.dispersion_deg, 2),
                     "Fiji amount": round(d.amount, 4),
                     "Fiji goodness": round(d.goodness, 4),
+                    "Area": source,
+                    "Area x0,y0,x1,y1 (px in chip)": f"{ax0},{ay0},{ax1},{ay1}",
                     "Steps used": steps,
                     "Parameters": params,
-                    "Histogram file": str(hist_csv),
+                    "Directionality input (8-bit)": str(fiji_input),
                     "Plot file": str(plot),
                 })
-                parts.append(f"ε = {e.epsilon:.3f}")
+                parts.append(f"\u03b5 = {e.epsilon:.3f}")
             except Exception as exc:  # one bad chip must not stop the rest
                 LOGGER.warning("Orientation failed for %s chip %s: %s", file_name, chip.index, exc)
                 eps_rows.append({**common, "Epsilon": "", "Steps used": steps, "Parameters": params,
                                  "Note": f"failed: {exc}"})
-                parts.append("ε failed")
+                parts.append("\u03b5 failed")
 
         if settings.thickness:
             try:
                 t = measure_thickness(img, pixel_size_um)
                 s = t.summary()
                 ov = details / "thickness" / f"{tag}_{_safe(target)}_thickness.png"
-                _save_png(thickness_overlay(img, t), ov)
+                ov_rgb = thickness_overlay(img, t)
+                _save_png(ov_rgb, ov)
+                if thick_canvas is None:
+                    full = dict(channels)[target]
+                    lo, hi = np.percentile(full[:: max(1, h // 1024), :: max(1, w // 1024)], (1, 99.7))
+                    g = np.clip((full.astype(np.float32) - lo) / max(hi - lo, 1e-6), 0, 1) * 0.85
+                    thick_canvas = np.stack([g, g, g], axis=-1)
+                thick_canvas[chip.y0:chip.y1, chip.x0:chip.x1] = ov_rgb
                 unit = s["unit"]
                 thick_rows.append({
                     **common,
@@ -220,13 +293,31 @@ def analyze_image(
         text = ", ".join(parts)
         texts.append(f"Chip {chip.index}: {text}" if len(chips) > 1 else text)
 
+    overlay_png = ""
+    if settings.split_chips or used_areas:
+        base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels])
+        overlay_png = str(details / f"{base}_chips.png")
+        _save_png(chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas) / 255.0, Path(overlay_png))
+    directionality_png = ""
+    if curves:
+        directionality_png = str(details / f"{base}_directionality.png")
+        _plot_all(curves, Path(directionality_png), f"{file_name}  ({target})")
+    thickness_png = ""
+    if thick_canvas is not None:
+        thickness_png = str(details / f"{base}_thickness.png")
+        _save_png(thick_canvas, Path(thickness_png))
+
     return {
         "epsilon_rows": eps_rows,
         "thickness_rows": thick_rows,
         "thickness_all": thick_all,
+        "histogram_rows": hist_rows,
         "chips": len(chips),
         "chip_files": chip_files,
         "overlay_png": overlay_png,
+        "directionality_png": directionality_png,
+        "thickness_png": thickness_png,
+        "areas": used_areas,
         "analysis_channel": target or "",
         "text": " | ".join(t for t in texts if t),
     }

@@ -22,9 +22,15 @@ from chip_focus_qc import PROJECT_NAME, __version__
 from chip_focus_qc.analysis.pipeline import AnalysisSettings
 from chip_focus_qc.focus_images import (
     DETAIL_LEVELS,
+    EXCEL_NAME,
+    FLUORESCENCE_METHODS,
+    image_base,
+    load_areas,
     load_summary,
     output_dir_for,
+    remeasure,
     run_focus_images,
+    save_area,
 )
 from chip_focus_qc.gui.app_settings import load_settings, save_settings
 from chip_focus_qc.gui.qt_compat import (
@@ -68,6 +74,10 @@ QUALITY_STYLE = {
 }
 COMPOSITE = "Composite"
 CHIPS_VIEW = "Chips"
+DIRECTIONALITY_VIEW = "Directionality"
+THICKNESS_VIEW = "Thickness"
+#: views whose PNG is not at full image resolution (areas cannot be drawn / shown on them)
+REDUCED_VIEWS = (CHIPS_VIEW, DIRECTIONALITY_VIEW)
 IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff")
 CHIP_CHOICES = [("Automatic", None), ("1 (no splitting)", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6)]
 
@@ -77,9 +87,11 @@ class FocusWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, files: list[Path], results_root: Path, detail: str, analysis: AnalysisSettings) -> None:
+    def __init__(self, files: list[Path], results_root: Path, detail: str, analysis: AnalysisSettings,
+                 fluorescence: str = "max") -> None:
         super().__init__()
         self.files, self.results_root, self.detail, self.analysis = files, results_root, detail, analysis
+        self.fluorescence = fluorescence
         self._stop = False
 
     def stop(self) -> None:
@@ -92,11 +104,29 @@ class FocusWorker(QObject):
                 on_file_done=lambda rows, name, i, n: self.file_done.emit(rows, name, i, n),
                 should_stop=lambda: self._stop, analysis=self.analysis,
                 # The window decides which Nikon-focused files to include (only ticked ones).
-                skip_already_focused=False,
+                skip_already_focused=False, fluorescence=self.fluorescence,
             )
             self.finished.emit(table)
         except Exception as exc:  # surfaced to the user, never a silent freeze
             LOGGER.exception("Focus run failed")
+            self.failed.emit(str(exc))
+
+
+class RemeasureWorker(QObject):
+    """Measurements only (no refocusing), e.g. after drawing an area of interest."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, results_root: Path, rows: list[dict], analysis: AnalysisSettings) -> None:
+        super().__init__()
+        self.results_root, self.rows, self.analysis = results_root, rows, analysis
+
+    def run(self) -> None:
+        try:
+            self.finished.emit(remeasure(self.results_root, self.rows, self.analysis))
+        except Exception as exc:
+            LOGGER.exception("Re-measuring failed")
             self.failed.emit(str(exc))
 
 
@@ -121,6 +151,8 @@ class SimpleWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: FocusWorker | None = None
         self._advanced = None
+        self._results_window = None
+        self._session_files: set[str] = set()
         self._current_rows: list[dict] = []
         try:
             self.analysis = AnalysisSettings.from_dict(json.loads(settings.get("analysis") or "{}"))
@@ -129,6 +161,8 @@ class SimpleWindow(QMainWindow):
         self._build_ui()
         self.detail_combo.setCurrentIndex(max(0, list(DETAIL_LEVELS).index(settings.get("detail", "standard"))
                                               if settings.get("detail") in DETAIL_LEVELS else 0))
+        fl = settings.get("fluorescence", "max")
+        self.fluor_combo.setCurrentIndex(max(0, self.fluor_combo.findData(fl if fl in FLUORESCENCE_METHODS else "max")))
         self._reload_summary()
         self._refresh_files()
 
@@ -145,6 +179,11 @@ class SimpleWindow(QMainWindow):
                        f"&nbsp;&nbsp;<span style='color:#57606a'>Sharp, all-in-focus images from your "
                        f"z-stacks</span>")
         header.addWidget(title, stretch=1)
+        self.results_button = QPushButton("\U0001F4CA Results of this session")
+        self.results_button.setToolTip("Table and charts (\u03b5, thickness) of every image measured since the "
+                                       "program was started; charts can be opened in separate windows.")
+        self.results_button.clicked.connect(self._open_results_window)
+        header.addWidget(self.results_button)
         self.advanced_button = QPushButton("Advanced…")
         self.advanced_button.setToolTip("Open the detailed fusion-QC window (diagnostics, parameters).")
         self.advanced_button.clicked.connect(self._open_advanced)
@@ -212,13 +251,26 @@ class SimpleWindow(QMainWindow):
         )
         detail_row.addWidget(self.detail_combo, stretch=1)
         v.addLayout(detail_row)
+        fluor_row = QHBoxLayout()
+        fluor_row.addWidget(QLabel("Fluorescence:"))
+        self.fluor_combo = QComboBox()
+        for key, text in FLUORESCENCE_METHODS.items():
+            self.fluor_combo.addItem(text, key)
+        self.fluor_combo.setToolTip(
+            "How fluorescence z-stacks are combined (brightfield always uses the sharpest plane).\n"
+            "Brightest plane per pixel = Fiji's Z Project > Max Intensity: no dark holes inside bright\n"
+            "myotubes; best for confocal images.\n"
+            "Sharpest plane per pixel: the all-in-focus method used for brightfield."
+        )
+        fluor_row.addWidget(self.fluor_combo, stretch=1)
+        v.addLayout(fluor_row)
 
         v.addSpacing(4)
         self.measure_check = QCheckBox("Also measure orientation (\u03b5) and myotube thickness")
         self.measure_check.setChecked(self.analysis.enabled)
         self.measure_check.setToolTip(
             "After focusing: split chips, run Directionality on the myosin channel, fit \u03b5, and measure "
-            "myotube thickness. Results: epsilon_summary.csv and myotube_thickness_*.csv."
+            "myotube thickness. Results: Measurements.xlsx in the results folder."
         )
         self.measure_check.toggled.connect(self._analysis_changed)
         v.addWidget(self.measure_check)
@@ -319,10 +371,35 @@ class SimpleWindow(QMainWindow):
         self.viewer.setMinimumSize(500, 400)
         self.viewer.setStyleSheet("background:#111;")
         self.viewer.clear_image("No image yet")
+        self.viewer.on_rect_drawn = self._area_drawn
         v.addWidget(self.viewer, stretch=1)
         self.viewer_caption = QLabel("")
         self.viewer_caption.setStyleSheet("color:#57606a;")
         v.addWidget(self.viewer_caption)
+
+        area = QHBoxLayout()
+        self.area_label = QLabel("<b>\u03b5 area:</b>")
+        area.addWidget(self.area_label)
+        self.draw_button = QPushButton("\u25ad Draw area")
+        self.draw_button.setCheckable(True)
+        self.draw_button.setToolTip(
+            "Drag a rectangle on the image to choose where orientation (\u03b5) is measured, e.g. the channel "
+            "between the wells.\nDraw one rectangle per chip. Then press \u201cMeasure again\u201d.\n"
+            "Without a drawn area the central channel of each chip is found automatically.")
+        self.draw_button.toggled.connect(self._toggle_draw)
+        area.addWidget(self.draw_button)
+        self.clear_area_button = QPushButton("Clear drawn areas")
+        self.clear_area_button.clicked.connect(self._clear_areas)
+        area.addWidget(self.clear_area_button)
+        self.remeasure_button = QPushButton("\u21bb Measure again")
+        self.remeasure_button.setToolTip("Repeat the measurements of this image with the current areas and "
+                                         "settings (the focused images are reused, nothing is refocused).")
+        self.remeasure_button.clicked.connect(self._remeasure)
+        area.addWidget(self.remeasure_button)
+        self.area_info = QLabel("")
+        self.area_info.setStyleSheet("color:#57606a;")
+        area.addWidget(self.area_info, stretch=1)
+        v.addLayout(area)
 
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
@@ -358,6 +435,8 @@ class SimpleWindow(QMainWindow):
             self.results_root = value
         save_settings({"dataset_root": self.dataset_root, "results_root": self.results_root})
         self._update_folder_labels()
+        if self._results_window is not None:
+            self._results_window.set_output_root(Path(self.results_root))
         self._reload_summary()
         self._refresh_files()
 
@@ -487,7 +566,8 @@ class SimpleWindow(QMainWindow):
                 return
             files = all_files
         detail = self.detail_combo.currentData()
-        save_settings({"detail": detail})
+        fluorescence = self.fluor_combo.currentData()
+        save_settings({"detail": detail, "fluorescence": fluorescence})
         self.run_button.setEnabled(False)
         self.stop_button.setVisible(True)
         self.stop_button.setEnabled(True)
@@ -498,7 +578,8 @@ class SimpleWindow(QMainWindow):
         self._run_started = time.monotonic()
 
         self._thread = QThread()
-        self._worker = FocusWorker([Path(f) for f in files], Path(self.results_root), detail, self.analysis)
+        self._worker = FocusWorker([Path(f) for f in files], Path(self.results_root), detail, self.analysis,
+                                   fluorescence)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.file_done.connect(self._on_file_done)
@@ -517,6 +598,8 @@ class SimpleWindow(QMainWindow):
 
     def _on_file_done(self, rows: list, name: str, i: int, total: int) -> None:
         self.progress.setValue(i)
+        if any(r.get("Analysis") for r in rows):
+            self._session_files.add(rows[0]["File"])
         self.status_label.setText(f"Finished {i} of {total}: {name}")
         new = pd.DataFrame(rows).astype(str)
         if not self.summary.empty:
@@ -537,6 +620,8 @@ class SimpleWindow(QMainWindow):
     def _on_finished(self, table) -> None:
         elapsed = time.monotonic() - getattr(self, "_run_started", time.monotonic())
         self._reload_summary()
+        if self._results_window is not None:
+            self._results_window.add_files(self._session_files)
         self.status_label.setText(f"Done in {elapsed:.0f} s. Images are in the results folder "
                                   "(📂 Open results folder).")
         self._end_run()
@@ -546,6 +631,7 @@ class SimpleWindow(QMainWindow):
         self._message(f"Something went wrong:\n{message}")
 
     def _end_run(self) -> None:
+        self.remeasure_button.setEnabled(True)
         self.run_button.setEnabled(True)
         self.stop_button.setVisible(False)
         self.progress.setVisible(False)
@@ -601,6 +687,7 @@ class SimpleWindow(QMainWindow):
         self._set_channels([])
         self.viewer.clear_image("")
         self.viewer_caption.setText("")
+        self._update_area_tools()
 
     def _row(self) -> dict | None:
         if not self._current_rows:
@@ -632,8 +719,11 @@ class SimpleWindow(QMainWindow):
             self.before_button.setChecked(False)
         channels = list(_json(row.get("channel_pngs")).keys())
         self._set_channels(([COMPOSITE] if row.get("composite_png") else []) + channels
-                           + ([CHIPS_VIEW] if row.get("chips_overlay_png") else []))
+                           + ([CHIPS_VIEW] if row.get("chips_overlay_png") else [])
+                           + ([DIRECTIONALITY_VIEW] if row.get("directionality_png") else [])
+                           + ([THICKNESS_VIEW] if row.get("thickness_png") else []))
         self._show_image(reset=True)
+        self._update_area_tools()
 
     def _set_channels(self, names: list[str]) -> None:
         previous = self.channel_group.checkedButton().text() if self.channel_group.checkedButton() else None
@@ -659,7 +749,15 @@ class SimpleWindow(QMainWindow):
         before = self.before_button.isChecked()
         if name == CHIPS_VIEW:
             overlay = row.get("chips_overlay_png")
-            return (Path(overlay) if overlay else None), "Chips found in this image (numbered as in the tables)"
+            return (Path(overlay) if overlay else None), ("Chips found in this image (numbered as in the tables); "
+                                                          "cyan: area used for \u03b5")
+        if name == DIRECTIONALITY_VIEW:
+            png = row.get("directionality_png")
+            return (Path(png) if png else None), "Directionality histogram and CODF fit (\u03b5) per chip"
+        if name == THICKNESS_VIEW:
+            png = row.get("thickness_png")
+            return (Path(png) if png else None), ("Thickness: green = myotube outline, magenta = measured "
+                                                  "centre lines")
         if name == COMPOSITE:
             path = row.get("best_plane_composite_png") if before else row.get("composite_png")
         else:
@@ -675,6 +773,7 @@ class SimpleWindow(QMainWindow):
             return
         self.viewer.load_image(path, keep_view=not reset)
         self.viewer_caption.setText(f"{caption}   ·   scroll to zoom, drag to move   ·   {path.name}")
+        self._show_area_boxes()
 
     def _full_screen(self) -> None:
         path, caption = self._image_path()
@@ -709,6 +808,138 @@ class SimpleWindow(QMainWindow):
         except OSError as exc:
             self._message(f"Could not save feedback:\n{exc}")
 
+    # ------------------------------------------------------------------ areas of interest
+
+    def _current_view(self) -> str:
+        b = self.channel_group.checkedButton()
+        return b.text() if b else ""
+
+    def _drawn_areas(self) -> list:
+        row = self._row()
+        if row is None or not self.results_root:
+            return []
+        return load_areas(Path(self.results_root)).get(image_base(row), [])
+
+    def _show_area_boxes(self) -> None:
+        if self._current_view() in REDUCED_VIEWS:
+            self.viewer.set_boxes([])
+        else:
+            self.viewer.set_boxes(self._drawn_areas())
+
+    def _update_area_tools(self) -> None:
+        row = self._row()
+        measured = row is not None and bool(row.get("channel_tifs")) and self.analysis.enabled
+        for w in (self.area_label, self.draw_button, self.clear_area_button, self.remeasure_button, self.area_info):
+            w.setVisible(measured)
+        if not measured:
+            if self.draw_button.isChecked():
+                self.draw_button.setChecked(False)
+            return
+        n = len(self._drawn_areas())
+        self.clear_area_button.setEnabled(n > 0)
+        self.area_info.setText(f"{n} drawn area(s) (cyan)" if n else
+                               "automatic: central channel of each chip" if self.analysis.orientation_area == "channel"
+                               else "whole chip")
+
+    def _toggle_draw(self, on: bool) -> None:
+        if on and self._current_view() in REDUCED_VIEWS:
+            # Draw on a full-resolution image (the composite, else the first channel).
+            buttons = [b for b in self.channel_group.buttons() if b.text() not in REDUCED_VIEWS]
+            if buttons:
+                buttons[0].setChecked(True)
+                self._show_image()
+        self.viewer.set_draw_mode(on)
+        if on:
+            self.status_label.setText("Drag a rectangle over the area to measure (one per chip).")
+
+    def _area_drawn(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        row = self._row()
+        if row is None:
+            return
+        base = image_base(row)
+        boxes = self._drawn_areas()
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        chips = _json(row.get("chip_files"))
+        # Replace a previous area of the same chip (the chip whose box contains the new centre).
+        chip_boxes = self._chip_boxes(row)
+        boxes = [b for b in boxes if not same_chip(b, (cx, cy), chip_boxes)]
+        boxes.append([x0, y0, x1, y1])
+        save_area(Path(self.results_root), base, boxes)
+        self.draw_button.setChecked(False)
+        self._show_area_boxes()
+        self._update_area_tools()
+        hint = " per chip" if len(chips) > 1 else ""
+        self.status_label.setText(f"Area saved{hint}. Press \u201cMeasure again\u201d to update \u03b5.")
+
+    def _chip_boxes(self, row) -> list[tuple[int, int, int, int]]:
+        """Chip boxes (x0, y0, x1, y1) of the shown image, from the measurement tables."""
+
+        from chip_focus_qc.focus_images import EPSILON_TABLE, THICKNESS_TABLE, load_table
+
+        for name in (EPSILON_TABLE, THICKNESS_TABLE):
+            t = load_table(Path(self.results_root), name)
+            if t.empty or "chip_box_xyxy" not in t.columns:
+                continue
+            t = t[(t["File"] == row.get("File")) & (t["Field"].astype(str) == str(row.get("Field")))]
+            out = []
+            for v in t["chip_box_xyxy"]:
+                try:
+                    out.append(tuple(int(x) for x in str(v).split(",")))
+                except ValueError:
+                    pass
+            if out:
+                return out
+        return []
+
+    def _clear_areas(self) -> None:
+        row = self._row()
+        if row is None:
+            return
+        save_area(Path(self.results_root), image_base(row), None)
+        self._show_area_boxes()
+        self._update_area_tools()
+        self.status_label.setText("Drawn areas removed. Press \u201cMeasure again\u201d to update \u03b5.")
+
+    def _remeasure(self) -> None:
+        if self._thread is not None or not self._current_rows:
+            return
+        rows = [dict(r) for r in self._current_rows]
+        self.remeasure_button.setEnabled(False)
+        self.run_button.setEnabled(False)
+        self.status_label.setText(f"Measuring {rows[0].get('File')} again\u2026")
+        self._thread = QThread()
+        self._worker = RemeasureWorker(Path(self.results_root), rows, self.analysis)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.finished.connect(self._on_remeasured)
+        self._worker.failed.connect(self._on_failed)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.finished.connect(self._cleanup_thread)
+        self._thread.start()
+
+    def _on_remeasured(self, rows) -> None:
+        self._reload_summary()
+        if rows:
+            self._session_files.add(str(rows[0].get("File")))
+        self.remeasure_button.setEnabled(True)
+        self.run_button.setEnabled(True)
+        self._show_current_file()
+        self.status_label.setText("Measured again. " + str(rows[0].get("Analysis", "")) if rows else "")
+        if self._results_window is not None:
+            self._results_window.add_files(self._session_files)
+
+    def _open_results_window(self) -> None:
+        from chip_focus_qc.gui.results_window import SessionResultsWindow
+
+        if not self.results_root:
+            return
+        if self._results_window is None:
+            self._results_window = SessionResultsWindow(Path(self.results_root), self)
+        self._results_window.add_files(self._session_files)
+        self._results_window.show()
+        self._results_window.raise_()
+
     # ------------------------------------------------------------------ misc
 
     def _analysis_changed(self, *_args, save: bool = True) -> None:
@@ -716,6 +947,8 @@ class SimpleWindow(QMainWindow):
         self.analysis.expected_chips = self.chips_combo.currentData()
         self.chips_combo.setEnabled(self.analysis.enabled and self.analysis.split_chips)
         self.analysis_settings_button.setEnabled(self.analysis.enabled)
+        if hasattr(self, "draw_button"):
+            self._update_area_tools()
         if save:
             save_settings({"analysis": json.dumps(self.analysis.as_dict())})
 
@@ -751,6 +984,19 @@ class SimpleWindow(QMainWindow):
             self._thread.quit()
             self._thread.wait(120000)
         event.accept()
+
+
+def same_chip(box, centre, chip_boxes) -> bool:
+    """True when ``box`` and the point ``centre`` fall in the same chip (with one chip, or
+    unknown chips, a new area always replaces the old one)."""
+
+    if len(chip_boxes) <= 1:
+        return True
+    bx, by = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    for x0, y0, x1, y1 in chip_boxes:
+        if x0 <= bx < x1 and y0 <= by < y1 and x0 <= centre[0] < x1 and y0 <= centre[1] < y1:
+            return True
+    return False
 
 
 def _json(value) -> dict:

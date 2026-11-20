@@ -11,7 +11,7 @@ def _selftest(out_dir: Path) -> int:
     import numpy as np
 
     from chip_focus_qc import __version__
-    from chip_focus_qc.core.depth_edf import depth_map_edf, select_backend
+    from chip_focus_qc.core.depth_edf import depth_map_edf, max_projection, select_backend
     from chip_focus_qc.focus_images import _save_png, _save_tiff, judge
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -35,6 +35,8 @@ def _selftest(out_dir: Path) -> int:
         _save_tiff(r.image, out_dir / "selftest.tif", "uint16", 0.74)
         _save_png(np.clip((r.image - 1000) / 4000, 0, 1), out_dir / "selftest.png")
         lines += [f"backend {ops.name}", f"gain {r.sharpness_gain:+.3f}", f"verdict {judge(r, 5).quality}"]
+        m = max_projection(stack, ops=ops)
+        lines.append(f"max projection best plane {m.best_plane_index + 1}")
 
         # Measurements: Directionality -> epsilon, and thickness (needs scikit-image).
         from chip_focus_qc.analysis.directionality import directionality
@@ -47,8 +49,12 @@ def _selftest(out_dir: Path) -> int:
         d = directionality(preprocess(lines_img, PreprocessSettings()))
         e = fit_epsilon(d.directions_deg, d.histogram)
         t = measure_thickness(lines_img.astype(np.float32), 0.74).summary()
+        import openpyxl  # noqa: F401  (Measurements.xlsx)
+        import pandas as pd
+
+        pd.DataFrame({"epsilon": [e.epsilon]}).to_excel(out_dir / "selftest.xlsx", index=False)
         lines += [f"epsilon {e.epsilon:.3f} angle {e.preferred_angle_deg:.1f}",
-                  f"thickness {t['mean']:.2f} um n={t['n_myotubes']}", "OK"]
+                  f"thickness {t['mean']:.2f} um n={t['n_myotubes']}", "excel OK", "OK"]
         code = 0
     except Exception as exc:  # report, do not crash silently
         lines.append(f"FAILED {type(exc).__name__}: {exc}")

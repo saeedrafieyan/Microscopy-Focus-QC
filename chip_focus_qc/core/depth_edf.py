@@ -39,6 +39,10 @@ DETAIL_PRESETS: dict[str, tuple[float, float, float]] = {
     "maximum": (0.8, 4.0, 5.0),
 }
 
+#: "standard" detail on large images estimates the (smooth) depth map on a binned copy
+#: of at most this many pixels; the output is still taken from the full-resolution planes.
+FAST_MAX_PIXELS = 4_000_000
+
 
 @dataclass(slots=True)
 class EDFResult:
@@ -209,7 +213,9 @@ def depth_map_edf(
     """Fuse a [Z, Y, X] stack into one all-in-focus image (raw intensity units)."""
 
     started = time.perf_counter()
-    arr = np.asarray(stack, dtype=np.float32)
+    # Kept in its own dtype (e.g. uint16): planes are converted one at a time, which halves
+    # the memory needed for large (stitched) stacks.
+    arr = np.asarray(stack)
     if arr.ndim == 2:
         arr = arr[None]
     if arr.ndim != 3:
@@ -219,7 +225,7 @@ def depth_map_edf(
     s_noise, s_window, s_smooth = _scaled_sigmas(detail, height, width, pixel_size_um)
 
     if z_count == 1:
-        plane = arr[0].copy()
+        plane = arr[0].astype(np.float32)
         mask = _tissue_mask_np(plane)
         return EDFResult(
             image=plane, depth=np.zeros((height, width), np.float32),
@@ -228,17 +234,22 @@ def depth_map_edf(
             tissue_confidence=1.0, backend=ops.name, runtime_seconds=time.perf_counter() - started,
         )
 
+    # Large images: estimate depth on a binned copy (the depth map is smooth anyway).
+    f = _bin_factor(detail, height, width)
+    if f > 1:
+        s_noise, s_window, s_smooth = max(0.6, s_noise / f), s_window / f, s_smooth / f
+
     # Pass 1 (streaming): per-pixel max focus, its z, running sum; per-plane mean focus.
     best_val = best_idx = sum_val = None
     plane_scores = np.zeros(z_count, dtype=np.float64)
     for z in range(z_count):
-        p = ops.asarray(arr[z])
+        p = ops.asarray(_bin(arr[z], f))
         lap = ops.laplace(ops.gauss(p, s_noise))
         fm = ops.gauss(lap * lap, s_window)
         plane_scores[z] = float(fm.mean())
         if best_val is None:
             best_val, sum_val = fm, fm.clone() if hasattr(fm, "clone") else fm.copy()
-            best_idx = ops.zeros((height, width))
+            best_idx = ops.zeros(fm.shape)
         else:
             better = fm > best_val
             best_idx = best_idx * (~better) + better * float(z)
@@ -261,6 +272,11 @@ def depth_map_edf(
     alpha = support / (support + k)
     depth = alpha * fine + (1.0 - alpha) * wide
     depth = depth.clamp(0.0, z_count - 1.0) if hasattr(depth, "clamp") else np.clip(depth, 0.0, z_count - 1.0)
+    if f > 1:
+        depth = ops.asarray(_upsample(ops.to_numpy(depth), f, (height, width), order=1))
+        confidence = ops.asarray(_upsample(ops.to_numpy(confidence), f, (height, width), order=1))
+        tissue_np = _upsample(tissue_np.astype(np.float32), f, (height, width), order=0) > 0.5
+        s_noise = DETAIL_PRESETS.get(detail, DETAIL_PRESETS["standard"])[0]
 
     # Pass 2 (streaming): linear interpolation between the two nearest planes.
     image = ops.zeros((height, width))
@@ -270,7 +286,7 @@ def depth_map_edf(
         image = image + ops.asarray(arr[z]) * w
 
     best_plane_index = int(np.argmax(plane_scores))
-    best_plane = arr[best_plane_index].copy()
+    best_plane = arr[best_plane_index].astype(np.float32)
     image_np = ops.to_numpy(image)
     depth_np = ops.to_numpy(depth)
     conf_np = np.clip(ops.to_numpy(confidence), 0.0, 1.0)
@@ -306,7 +322,76 @@ def _tissue_mask_np(plane: np.ndarray) -> np.ndarray:
     return _tissue_mask_from_focus(fm)
 
 
+def _bin_factor(detail: str, height: int, width: int) -> int:
+    if detail != "standard" or height * width <= FAST_MAX_PIXELS:
+        return 1
+    return int(min(4, math.ceil(math.sqrt(height * width / FAST_MAX_PIXELS))))
+
+
+def _bin(plane: np.ndarray, f: int) -> np.ndarray:
+    """Block mean over f x f pixels (edge blocks use the pixels that exist)."""
+
+    if f <= 1:
+        return plane.astype(np.float32, copy=False)
+    h, w = plane.shape
+    ph, pw = (-h) % f, (-w) % f
+    if ph or pw:
+        plane = np.pad(plane, ((0, ph), (0, pw)), mode="edge")
+    return plane.reshape(plane.shape[0] // f, f, plane.shape[1] // f, f).mean(axis=(1, 3), dtype=np.float32)
+
+
+def _upsample(a: np.ndarray, f: int, shape: tuple[int, int], order: int) -> np.ndarray:
+    from scipy import ndimage
+
+    up = ndimage.zoom(a.astype(np.float32), f, order=order, mode="nearest", grid_mode=True)
+    return up[: shape[0], : shape[1]].astype(np.float32, copy=False)
+
+
+def max_projection(stack: np.ndarray, *, device: str = "auto", ops=None) -> EDFResult:
+    """Maximum-intensity projection (Fiji: Z Project > Max Intensity), for fluorescence.
+
+    In fluorescence, and especially confocal, out-of-focus planes are dark, so the
+    brightest value of each pixel is its in-focus value; a sharpness-based depth choice
+    can pick a dark plane inside smooth, bright structures and leave holes.
+    ``depth`` is the plane of the brightest value; the "best plane" is the sharpest one.
+    """
+
+    started = time.perf_counter()
+    arr = np.asarray(stack)
+    if arr.ndim == 2:
+        arr = arr[None]
+    z_count, height, width = arr.shape
+    ops = ops or select_backend(device)
+    image = arr.max(axis=0).astype(np.float32)
+    depth = arr.argmax(axis=0).astype(np.float32)
+    f = max(1, int(math.ceil(math.sqrt(height * width / 1_000_000))))
+    scores = []
+    for z in range(z_count):
+        p = ops.asarray(_bin(arr[z], f))
+        lap = ops.laplace(ops.gauss(p, 1.0))
+        scores.append(float((lap * lap).mean()))
+    best_plane_index = int(np.argmax(scores))
+    best_plane = arr[best_plane_index].astype(np.float32)
+    # Signal pixels: clearly brighter than the background (Otsu on a subsample).
+    sub = image[:: max(1, height // 512), :: max(1, width // 512)]
+    from chip_focus_qc.analysis.chips import _otsu
+
+    signal = image > _otsu(sub.ravel()) if np.ptp(sub) > 0 else np.ones_like(image, bool)
+    tissue_depth = depth[signal] if np.any(signal) else depth.ravel()
+    edge = float(np.mean((tissue_depth < 0.5) | (tissue_depth > z_count - 1.5))) if z_count > 1 else 0.0
+    sharp_mip = _masked_sharpness(ops, image, signal, 1.0)
+    sharp_best = _masked_sharpness(ops, best_plane, signal, 1.0)
+    return EDFResult(
+        image=image, depth=depth, confidence=np.ones((height, width), np.float32),
+        best_plane_index=best_plane_index, best_plane=best_plane, tissue_mask=signal,
+        sharpness_edf=sharp_mip, sharpness_best_plane=sharp_best, edge_depth_fraction=edge,
+        tissue_confidence=1.0, backend=ops.name, runtime_seconds=time.perf_counter() - started,
+    )
+
+
 def _masked_sharpness(ops, image: np.ndarray, mask: np.ndarray, s_noise: float) -> float:
+    if min(image.shape) < 3:
+        return float(np.var(image))
     t = ops.gauss(ops.asarray(image), s_noise)
     energy = ops.to_numpy(ops.gradient_energy(t))
     return float(np.mean(energy[mask])) if np.any(mask) else float(np.mean(energy))

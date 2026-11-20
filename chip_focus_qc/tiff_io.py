@@ -78,27 +78,32 @@ def _channel_names(tif, n: int, rgb: bool) -> list[str]:
     return out
 
 
-def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
-    import tifffile
+MIN_SIDE = 8  # an image side smaller than this means the axes were misread
 
-    file_path = Path(file_path)
-    with tifffile.TiffFile(file_path) as tif:
-        series = tif.series[0]
-        axes = series.axes.upper()
-        data = series.asarray()
-        page = tif.pages[0]
-        pixel = _pixel_size_um(tif, page)
-        dtype = str(data.dtype)
 
-    # Normalise to (T, Z, C, Y, X).
-    arr = np.asarray(data)
+def _normalise(arr: np.ndarray, axes: str) -> tuple[np.ndarray, bool]:
+    """(T, Z, C, Y, X) array from a tifffile series; second value: RGB input."""
+
+    axes = axes.upper()
     rgb = "S" in axes and arr.shape[axes.index("S")] in (3, 4)
     for gen in ("I", "Q"):
-        if gen in axes:
+        while gen in axes:
             n = arr.shape[axes.index(gen)]
-            target = "C" if (n <= MAX_PAGES_AS_CHANNELS and "C" not in axes) else ("Z" if "Z" not in axes else "T")
-            axes = axes.replace(gen, target)
+            if n <= MAX_PAGES_AS_CHANNELS and "C" not in axes and not rgb:
+                target = "C"
+            elif "Z" not in axes:
+                target = "Z"
+            elif "T" not in axes:
+                target = "T"
+            else:
+                target = "E"  # extra axis: first index is used
+            i = axes.index(gen)
+            axes = axes[:i] + target + axes[i + 1:]
     if "S" in axes:
+        if rgb and "C" in axes and "Z" not in axes:
+            # ImageJ has no multi-channel RGB: an RGB stack's page axis is depth.
+            i = axes.index("C")
+            axes = axes[:i] + "Z" + axes[i + 1:]
         if "C" in axes:  # both: fold samples into channels
             arr = np.moveaxis(arr, axes.index("S"), axes.index("C") + 1)
             axes = axes.replace("S", "")
@@ -106,7 +111,7 @@ def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
             arr = arr.reshape(arr.shape[:ci] + (-1,) + arr.shape[ci + 2:])
         else:
             axes = axes.replace("S", "C")
-        if arr.shape[axes.index("C")] == 4:  # drop alpha
+        if rgb and arr.shape[axes.index("C")] == 4:  # drop alpha
             arr = np.take(arr, [0, 1, 2], axis=axes.index("C"))
     for ax in "TZC":
         if ax not in axes:
@@ -114,17 +119,74 @@ def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
             axes = ax + axes
     # Collapse unknown extra axes by taking the first index.
     for a in list(axes):
-        if a not in "TZCYX":
+        if a not in "TZCYX" and a in axes:
             arr = np.take(arr, 0, axis=axes.index(a))
-            axes = axes.replace(a, "")
-    arr = np.transpose(arr, [axes.index(a) for a in "TZCYX"])
-    n_t, n_z, n_c = arr.shape[:3]
-    with tifffile.TiffFile(file_path) as tif:
-        names = _channel_names(tif, n_c, rgb)
+            axes = axes.replace(a, "", 1)
+    return np.transpose(arr, [axes.index(a) for a in "TZCYX"]), rgb
 
+
+def _from_pages(tif) -> tuple[np.ndarray, bool]:
+    """Fallback: every page is one plane (or an RGB plane); pages are a z-stack, or
+    channels when there are only a few of them."""
+
+    planes = [p.asarray() for p in tif.pages]
+    shapes = {pl.shape for pl in planes}
+    if len(shapes) != 1:
+        planes = [planes[0]]  # mixed page sizes (thumbnails, pyramids): first page only
+    first = planes[0]
+    if first.ndim == 3 and first.shape[-1] in (3, 4):  # RGB pages
+        data = np.stack([pl[..., :3] for pl in planes])  # Z, Y, X, S
+        return np.moveaxis(data, -1, 1)[np.newaxis], True  # T, Z, C, Y, X
+    if first.ndim != 2:
+        raise ValueError(f"unsupported page shape {first.shape}")
+    data = np.stack(planes)
+    if 1 < len(planes) <= MAX_PAGES_AS_CHANNELS:
+        return data[np.newaxis, np.newaxis], False  # T, Z=1, C, Y, X
+    return data[np.newaxis, :, np.newaxis], False  # T, Z, C=1, Y, X
+
+
+def read_tiff(file_path: Path) -> tuple[np.ndarray, list[str], float | None, str]:
+    """(T, Z, C, Y, X) data, channel names, pixel size (um), source dtype."""
+
+    import tifffile
+
+    file_path = Path(file_path)
+    with tifffile.TiffFile(file_path) as tif:
+        page = tif.pages[0]
+        pixel = _pixel_size_um(tif, page)
+        arr = rgb = None
+        problem = ""
+        try:
+            series = tif.series[0]
+            arr, rgb = _normalise(np.asarray(series.asarray()), series.axes)
+            if min(arr.shape[-2:]) < MIN_SIDE:
+                problem = f"axes {series.axes}, shape {series.shape}"
+                arr = None
+        except Exception as exc:  # unusual metadata: fall back to reading pages
+            problem = f"{type(exc).__name__}: {exc}"
+            arr = None
+        if arr is None:
+            try:
+                arr, rgb = _from_pages(tif)
+            except Exception as exc:
+                raise ValueError(f"could not understand the TIFF layout ({problem or exc})") from exc
+            if min(arr.shape[-2:]) < MIN_SIDE:
+                raise ValueError(f"the image is only {arr.shape[-2]} x {arr.shape[-1]} pixels ({problem})")
+        names = _channel_names(tif, arr.shape[2], rgb)
+    dtype = str(arr.dtype)
+    if dtype == "bool":
+        arr = arr.astype(np.uint8)
+        dtype = "uint8"
+    return arr, names, pixel, dtype
+
+
+def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
+    file_path = Path(file_path)
+    arr, names, pixel, dtype = read_tiff(file_path)
+    n_t, n_z, n_c = arr.shape[:3]
     for t in range(n_t):
         def _load(c: int, t=t) -> np.ndarray:
-            return arr[t, :, c].astype(np.float32)
+            return arr[t, :, c]
 
         yield ND2Field(
             file_path=file_path, time_index=t, position_index=None, extra_indices={},

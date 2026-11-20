@@ -84,7 +84,7 @@ def is_already_focused(path: Path) -> bool:
 class ND2Field:
     """One field of view (time point / position) with all its channels.
 
-    ``load_channel(c)`` returns a float32 [Z, Y, X] stack; it is only valid while
+    ``load_channel(c)`` returns a [Z, Y, X] stack in the file's dtype (float32 for RGB); it is only valid while
     the generator that produced this field has not advanced.
     """
 
@@ -181,8 +181,9 @@ def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
                                     selector.append(0)
                             plane = _compute_plane(data[tuple(selector)])
                             while plane.ndim > 2:  # RGB 'S' axis -> luminance
-                                plane = plane.mean(axis=-1 if plane.shape[-1] <= 4 else 0)
-                            planes.append(plane.astype(np.float32, copy=False))
+                                plane = plane.mean(axis=-1 if plane.shape[-1] <= 4 else 0, dtype=np.float32)
+                            planes.append(plane)
+                        # Native dtype (uint16): half the memory of float32 for large stacks.
                         return np.stack(planes, axis=0)
 
                     yield ND2Field(

@@ -191,8 +191,85 @@ def detect_chips(
     return chips
 
 
-def chip_overlay(base_rgb: np.ndarray, chips: list[Chip]) -> np.ndarray:
-    """RGB uint8 overlay with numbered chip boxes (for checking the split by eye)."""
+#: central-channel detection: the channel must be clearly narrower than the wells.
+MIN_NARROWING = 1.4
+BRIDGE_LEVEL = 0.35  # columns whose tissue height is within this fraction above the minimum
+
+
+def central_channel_box(
+    channels: list[tuple[str, np.ndarray]],
+    pixel_size_um: float | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Area of interest for orientation in one chip: the narrow channel between the two
+    wells (the "bridge" of a dumbbell-shaped chip), as (x0, y0, x1, y1) in chip pixels.
+
+    The tissue outline is found as in ``detect_chips``; along the chip's long axis, the
+    tissue height is smallest in the channel. Returns None when the chip has no clear
+    narrowing (then the whole chip is used).
+    """
+
+    from scipy import ndimage
+
+    h, w = channels[0][1].shape
+    step = max(1, int(np.ceil(max(h, w) / 512)))
+    px = (pixel_size_um or 0.74) * step
+    sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
+    if float(np.ptp(sig)) <= 0:
+        return None
+    mask = sig > _otsu(sig)
+    r = max(1, int(round(12.0 / px)))
+    mask = ndimage.binary_closing(mask, structure=np.ones((2 * r + 1, 2 * r + 1)), border_value=0)
+    mask = ndimage.binary_fill_holes(mask)
+    lab, n = ndimage.label(mask)
+    if n == 0:
+        return None
+    sizes = ndimage.sum(mask, lab, index=np.arange(1, n + 1))
+    mask = lab == (int(np.argmax(sizes)) + 1)
+    vertical = mask.shape[0] > mask.shape[1]
+    m = mask.T if vertical else mask  # long axis along x
+    rows = np.arange(m.shape[0])[:, None]
+    has = m.any(axis=0)
+    if has.sum() < 10:
+        return None
+    first = np.where(m, rows, m.shape[0]).min(axis=0)
+    last = np.where(m, rows, -1).max(axis=0)
+    span = np.where(has, last - first + 1, 0).astype(np.float64)
+    span = ndimage.uniform_filter1d(span, max(3, m.shape[1] // 40))
+    cols = np.nonzero(has)[0]
+    lo, hi = int(cols[0]), int(cols[-1]) + 1
+    length = hi - lo
+    inner = slice(lo + int(0.15 * length), hi - int(0.15 * length))
+    seg = span[inner]
+    if seg.size < 3:
+        return None
+    c = inner.start + int(np.argmin(seg))
+    s_min, s_max = float(span[c]), float(span[lo:hi].max())
+    if s_min <= 0 or s_max < MIN_NARROWING * s_min:
+        return None
+    level = s_min + BRIDGE_LEVEL * (s_max - s_min)
+    a = c
+    while a > lo and span[a - 1] <= level:
+        a -= 1
+    b = c + 1
+    while b < hi and span[b] <= level:
+        b += 1
+    if b - a < 0.1 * length:
+        return None
+    pad = int(0.05 * (b - a))
+    a, b = a + pad, b - pad
+    y0 = int(np.median(first[a:b]))
+    y1 = int(np.median(last[a:b])) + 1
+    if y1 - y0 < 3:
+        return None
+    if vertical:  # back to image axes
+        a, b, y0, y1 = y0, y1, a, b
+    x0, x1, yy0, yy1 = a * step, min(w, b * step), y0 * step, min(h, y1 * step)
+    return (int(x0), int(yy0), int(x1), int(yy1))
+
+
+def chip_overlay(base_rgb: np.ndarray, chips: list[Chip], areas: list[tuple[int, int, int, int]] | None = None) -> np.ndarray:
+    """RGB uint8 overlay with numbered chip boxes (for checking the split by eye) and the
+    orientation areas (full-image pixels) in cyan."""
 
     from PIL import Image, ImageDraw, ImageFont
 
@@ -203,10 +280,15 @@ def chip_overlay(base_rgb: np.ndarray, chips: list[Chip]) -> np.ndarray:
     d = ImageDraw.Draw(img)
     try:
         font = ImageFont.truetype("arial.ttf", max(18, img.width // 40))
+        small = ImageFont.truetype("arial.ttf", max(14, img.width // 70))
     except OSError:
-        font = ImageFont.load_default()
+        font = small = ImageFont.load_default()
     for c in chips:
         box = [c.x0 // scale, c.y0 // scale, c.x1 // scale - 1, c.y1 // scale - 1]
         d.rectangle(box, outline=(255, 220, 0), width=max(2, img.width // 400))
         d.text((box[0] + 8, box[1] + 6), f"Chip {c.index}", fill=(255, 220, 0), font=font)
+    for x0, y0, x1, y1 in areas or []:
+        box = [x0 // scale, y0 // scale, max(x0 // scale + 1, x1 // scale - 1), max(y0 // scale + 1, y1 // scale - 1)]
+        d.rectangle(box, outline=(0, 230, 255), width=max(2, img.width // 500))
+        d.text((box[0] + 4, box[3] + 2), "\u03b5 area", fill=(0, 230, 255), font=small)
     return np.asarray(img)

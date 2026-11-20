@@ -5,7 +5,9 @@ One call turns ND2 z-stacks into ready-to-use all-in-focus images:
     <output>/Focused images/<file>_<channel>.tif   16-bit, original intensity values
     <output>/Focused images/<file>_<channel>.png   8-bit display image
     <output>/Focused images/<file>_composite.png   colour merge (multi-channel files)
+    <output>/Focused images/<file>_composite.tif   fluorescence channels as an ImageJ composite
     <output>/Focused images/summary.csv            one plain-language row per image
+    <output>/Focused images/Measurements.xlsx       epsilon, thickness, histograms (when measured)
     <output>/Focused images/_details/...            best single plane + depth map (for comparison)
 
 Each image gets a plain quality verdict (Good / Check / Single plane) and a
@@ -25,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from chip_focus_qc import __version__
-from chip_focus_qc.core.depth_edf import EDFResult, depth_map_edf, select_backend
+from chip_focus_qc.core.depth_edf import EDFResult, depth_map_edf, max_projection, select_backend
 from chip_focus_qc.nd2_io import ND2Field, is_already_focused, iter_nd2_fields  # noqa: F401
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +37,12 @@ DETAILS_DIR = "_details"
 SUMMARY_NAME = "summary.csv"
 
 DETAIL_LEVELS = {"standard": "Standard (recommended)", "maximum": "Maximum detail"}
+
+#: How fluorescence channels are combined. Brightfield always uses the depth map.
+FLUORESCENCE_METHODS = {
+    "max": "Brightest plane per pixel (max projection, recommended)",
+    "edf": "Sharpest plane per pixel (like brightfield)",
+}
 
 #: Quality thresholds (calibrated on the newpics validation set, 41 files).
 MIN_GAIN_TO_COMBINE = 0.0  # combined image must be sharper than the best single plane
@@ -48,13 +56,24 @@ SUMMARY_COLUMNS = [
     "sharpness_gain", "edge_fraction", "confidence", "backend", "seconds",
     "composite_png", "channel_pngs", "channel_tifs", "best_plane_pngs",
     "best_plane_composite_png", "depth_pngs", "file_path", "software_version",
-    "Analysis", "chips_overlay_png", "chip_files",
+    "Analysis", "chips_overlay_png", "chip_files", "composite_tif", "fluorescence_method",
+    "directionality_png", "thickness_png", "image_base",
 ]
 
 #: Analysis tables (one row per chip / per myotube), merged across runs by file name.
+#: Kept as CSV under _details/tables; the user-facing file is Measurements.xlsx.
 EPSILON_TABLE = "epsilon_summary.csv"
 THICKNESS_TABLE = "myotube_thickness_summary.csv"
 THICKNESS_ALL_TABLE = "myotube_thickness_all.csv"
+HISTOGRAM_TABLE = "directionality_histograms.csv"
+TABLES_DIR = "tables"
+EXCEL_NAME = "Measurements.xlsx"
+EXCEL_SHEETS = [  # (sheet name, table)
+    ("Epsilon", EPSILON_TABLE),
+    ("Thickness per chip", THICKNESS_TABLE),
+    ("Thickness all myotubes", THICKNESS_ALL_TABLE),
+    ("Directionality histograms", HISTOGRAM_TABLE),
+]
 
 QUALITY_ORDER = {"Could not read": 3, "Check": 2, "Good": 1, "Single plane": 0}
 
@@ -139,6 +158,40 @@ def _save_tiff(image: np.ndarray, path: Path, source_dtype: str, pixel_size_um: 
     tifffile.imwrite(path, data, imagej=data.dtype != np.float64, **kwargs)
 
 
+def _lut(color: tuple[float, float, float] | None) -> np.ndarray:
+    ramp = np.arange(256, dtype=np.float32)
+    c = (1.0, 1.0, 1.0) if color is None else color
+    return np.stack([np.rint(ramp * k) for k in c]).astype(np.uint8)
+
+
+def save_composite_tiff(channels: list[tuple[str, np.ndarray]], path: Path, source_dtype: str,
+                        pixel_size_um: float | None) -> bool:
+    """Fluorescence channels as one ImageJ multi-channel composite (opens in Fiji in colour,
+    like Image > Color > Merge Channels). Values are unchanged; brightfield is left out.
+    Returns False when there is nothing to merge."""
+
+    import tifffile
+
+    fluor = [(n, img) for n, img in channels if not is_transmitted(n)]
+    if not fluor or len(channels) < 2:
+        return False
+    dtype = source_dtype if source_dtype in ("uint8", "uint16") else "uint16"
+    info = np.iinfo(np.dtype(dtype))
+    data = np.stack([np.clip(np.rint(img), info.min, info.max).astype(dtype) for _, img in fluor])
+    ranges: list[float] = []
+    for _, img in fluor:
+        ranges += list(_display_range(img, False))
+    meta = {"axes": "CYX", "mode": "composite", "Labels": [n for n, _ in fluor],
+            "LUTs": [_lut(channel_color(n)) for n, _ in fluor], "Ranges": tuple(ranges)}
+    kwargs = {}
+    if pixel_size_um:
+        kwargs["resolution"] = (1.0 / pixel_size_um, 1.0 / pixel_size_um)
+        meta["unit"] = "um"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tifffile.imwrite(path, data, imagej=True, metadata=meta, **kwargs)
+    return True
+
+
 def _depth_png(depth: np.ndarray, num_z: int, path: Path) -> None:
     """Colour depth map (diagnostic), downsampled to <= 1600 px wide."""
 
@@ -197,6 +250,23 @@ def judge(r: EDFResult, num_z: int) -> Verdict:
                    f"Sharp all-in-focus image, {int(round(100 * gain))}% sharper than the best single plane.", True)
 
 
+def judge_projection(r: EDFResult, num_z: int) -> Verdict:
+    """Verdict for a fluorescence maximum-intensity projection."""
+
+    if num_z <= 1:
+        return Verdict("Single plane (copied as-is)", "Single plane",
+                       "Only one plane was recorded, so there was nothing to combine.", False)
+    result = f"Max projection ({num_z} planes)"
+    if num_z >= MIN_PLANES_FOR_EDGE_CHECK and r.edge_depth_fraction > EDGE_DEPTH_CHECK:
+        pct = int(round(100 * r.edge_depth_fraction))
+        return Verdict(result, "Check",
+                       f"{pct}% of the signal is brightest in the first or last plane, so part of the sample "
+                       "may lie outside the imaged depth. Consider a wider z-range next time.", True)
+    return Verdict(result, "Good",
+                   "Each pixel shows its brightest value across the planes (as Fiji's Z Project, Max "
+                   "Intensity).", True)
+
+
 # --------------------------------------------------------------------------- processing
 
 
@@ -204,15 +274,20 @@ def output_dir_for(output_root: Path) -> Path:
     return Path(output_root) / FOCUSED_DIR
 
 
-def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None) -> dict:
+def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None,
+                  fluorescence: str = "max", areas: dict | None = None) -> dict:
     started = time.perf_counter()
     details = out_dir / DETAILS_DIR
     base = _safe(field.base_name)
     per_channel = []
     for c, name in enumerate(field.channel_names):
         stack = field.load_channel(c)
-        r = depth_map_edf(stack, detail=detail, pixel_size_um=field.pixel_size_um, ops=ops)
-        v = judge(r, stack.shape[0])
+        if fluorescence == "max" and not is_transmitted(name) and stack.shape[0] > 1:
+            r = max_projection(stack, ops=ops)
+            v = judge_projection(r, stack.shape[0])
+        else:
+            r = depth_map_edf(stack, detail=detail, pixel_size_um=field.pixel_size_um, ops=ops)
+            v = judge(r, stack.shape[0])
         final = r.image if v.use_edf else r.best_plane
         per_channel.append((name, r, v, final, stack.shape[0]))
         del stack
@@ -239,8 +314,11 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         comp_final.append((name, final, rng))
         comp_best.append((name, r.best_plane, rng))
 
-    composite_png = best_composite_png = ""
+    composite_png = best_composite_png = composite_tif = ""
     if len(per_channel) > 1:
+        ctif = out_dir / f"{base}_composite.tif"
+        if save_composite_tiff([(n, f) for n, f, _ in comp_final], ctif, field.source_dtype, field.pixel_size_um):
+            composite_tif = str(ctif)
         composite_png = str(out_dir / f"{base}_composite.png")
         _save_png(make_composite(comp_final), Path(composite_png))
         best_composite_png = str(details / f"{base}_composite_best_plane.png")
@@ -257,7 +335,8 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     if field.multi_time:
         field_label.append(f"Time point {field.time_index + 1} of {field.num_times}")
     field_text = ", ".join(field_label) or "-"
-    extra: dict = {"Analysis": "", "chips_overlay_png": "", "chip_files": ""}
+    extra: dict = {"Analysis": "", "chips_overlay_png": "", "chip_files": "", "directionality_png": "",
+                   "thickness_png": ""}
     tables: dict = {}
     if analysis is not None and analysis.enabled:
         from chip_focus_qc.analysis.pipeline import analyze_image
@@ -266,12 +345,13 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             file_name=field.file_path.name, base=base, field_label=field_text,
             channels=[(name, final) for name, _, _, final, _ in per_channel],
             pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
-            out_dir=out_dir, settings=analysis,
+            out_dir=out_dir, settings=analysis, areas=areas,
         )
         extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
-                 "chip_files": json.dumps(res["chip_files"])}
+                 "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
+                 "thickness_png": res["thickness_png"]}
         tables = {EPSILON_TABLE: res["epsilon_rows"], THICKNESS_TABLE: res["thickness_rows"],
-                  THICKNESS_ALL_TABLE: res["thickness_all"]}
+                  THICKNESS_ALL_TABLE: res["thickness_all"], HISTOGRAM_TABLE: res["histogram_rows"]}
     return {
         **extra,
         "_tables": tables,
@@ -288,6 +368,9 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         "backend": r_w.backend,
         "seconds": round(time.perf_counter() - started, 2),
         "composite_png": composite_png,
+        "composite_tif": composite_tif,
+        "fluorescence_method": fluorescence,
+        "image_base": base,
         "channel_pngs": json.dumps(channel_pngs),
         "channel_tifs": json.dumps(channel_tifs),
         "best_plane_pngs": json.dumps(best_pngs),
@@ -306,10 +389,118 @@ def iter_fields(path: Path):
     return iter_tiff_fields(Path(path)) if is_tiff(path) else iter_nd2_fields(Path(path))
 
 
-def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None, analysis=None) -> list[dict]:
+def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None, analysis=None,
+                 fluorescence: str = "max") -> list[dict]:
     ops = ops or select_backend("auto")
     out_dir.mkdir(parents=True, exist_ok=True)
-    return [process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis) for f in iter_fields(Path(path))]
+    areas = load_areas(out_dir.parent) if analysis is not None and analysis.enabled else {}
+    return [process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis, fluorescence=fluorescence,
+                          areas=areas.get(_safe(f.base_name)))
+            for f in iter_fields(Path(path))]
+
+
+# --------------------------------------------------------------------------- areas of interest
+
+AREAS_NAME = "areas_of_interest.json"
+
+
+def _areas_path(output_root: Path) -> Path:
+    return output_dir_for(output_root) / DETAILS_DIR / AREAS_NAME
+
+
+def load_areas(output_root: Path) -> dict:
+    """Hand-drawn areas for Directionality: {image base name: [[x0, y0, x1, y1], ...]} in
+    full-image pixels. Each chip uses the area whose centre lies inside it."""
+
+    path = _areas_path(output_root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_area(output_root: Path, base: str, boxes: list[list[int]] | None) -> None:
+    """Set (or with ``None``/empty, remove) the hand-drawn areas of one image."""
+
+    data = load_areas(output_root)
+    if boxes:
+        data[base] = [[int(v) for v in b] for b in boxes]
+    else:
+        data.pop(base, None)
+    path = _areas_path(output_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+
+def image_base(row: dict) -> str:
+    """The safe base name of a summary row's image (used for output names and areas)."""
+
+    if row.get("image_base"):
+        return str(row["image_base"])
+    tifs = _json_dict(row.get("channel_tifs"))
+    for name, tif in tifs.items():
+        stem = Path(tif).stem
+        suffix = "_" + _safe(name)
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return _safe(Path(str(row.get("File", "image"))).stem)
+
+
+def _json_dict(value) -> dict:
+    try:
+        data = json.loads(value) if value else {}
+        return data if isinstance(data, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
+    """Measure again from the saved focused images (no refocusing), e.g. after an area of
+    interest was drawn. ``rows``: all summary rows of one file. Returns the updated rows."""
+
+    import tifffile
+
+    from chip_focus_qc.analysis.pipeline import analyze_image
+    from chip_focus_qc.tiff_io import _pixel_size_um
+
+    out_dir = output_dir_for(output_root)
+    areas = load_areas(output_root)
+    tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: [],
+                                     HISTOGRAM_TABLE: []}
+    updated = []
+    for row in rows:
+        tifs = _json_dict(row.get("channel_tifs"))
+        if not tifs:
+            updated.append(row)
+            continue
+        channels, pixel, dtype = [], None, "uint16"
+        for name, tif in tifs.items():
+            with tifffile.TiffFile(tif) as t:
+                channels.append((name, t.asarray().astype(np.float32)))
+                pixel = pixel or _pixel_size_um(t, t.pages[0])
+                dtype = str(t.pages[0].dtype)
+        base = image_base(row)
+        res = analyze_image(
+            file_name=str(row.get("File")), base=base, field_label=str(row.get("Field", "-")),
+            channels=channels, pixel_size_um=pixel, source_dtype=dtype, out_dir=out_dir,
+            settings=analysis, areas=areas.get(base),
+        )
+        new = dict(row)
+        new.update({"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
+                    "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
+                    "thickness_png": res["thickness_png"], "image_base": base, "software_version": __version__})
+        updated.append(new)
+        tables[EPSILON_TABLE] += res["epsilon_rows"]
+        tables[THICKNESS_TABLE] += res["thickness_rows"]
+        tables[THICKNESS_ALL_TABLE] += res["thickness_all"]
+        tables[HISTOGRAM_TABLE] += res["histogram_rows"]
+    names = {str(r.get("File")) for r in rows}
+    for name, trows in tables.items():
+        _write_table(output_root, name, trows, names)
+    write_excel(output_root)
+    _write_summary(output_root, updated, {str(r.get("file_path")) for r in rows})
+    return updated
 
 
 def error_row(path: Path, message: str) -> dict:
@@ -348,10 +539,17 @@ def _write_summary(output_root: Path, new_rows: list[dict], processed_files: set
     return table
 
 
+def _table_path(output_root: Path, name: str) -> Path:
+    return output_dir_for(output_root) / DETAILS_DIR / TABLES_DIR / name
+
+
 def load_table(output_root: Path, name: str) -> pd.DataFrame:
-    path = output_dir_for(output_root) / name
+    path = _table_path(output_root, name)
     if not path.exists():
-        return pd.DataFrame()
+        legacy = output_dir_for(output_root) / name  # 0.3.0 kept the tables next to the images
+        if not legacy.exists():
+            return pd.DataFrame()
+        path = legacy
     return pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
 
 
@@ -364,14 +562,79 @@ def _write_table(output_root: Path, name: str, new_rows: list[dict], processed_n
     new = pd.DataFrame(new_rows)
     if new.empty and old.empty:
         return
-    table = pd.concat([old, new.astype(str)], ignore_index=True) if not old.empty else new
+    table = pd.concat([old, new.astype(str)], ignore_index=True) if not old.empty else new.astype(str)
     sort_cols = [c for c in ("File", "Field", "Chip", "Myotube") if c in table.columns]
     if sort_cols:
         table = table.sort_values(sort_cols, kind="stable",
                                   key=lambda col: pd.to_numeric(col, errors="coerce").fillna(0)
                                   if col.name in ("Chip", "Myotube") else col)
-    path = output_dir_for(output_root) / name
+    path = _table_path(output_root, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
     table.to_csv(path, index=False, encoding="utf-8-sig")
+    legacy = output_dir_for(output_root) / name
+    if legacy.exists():  # moved into _details/tables (the Excel file replaces it)
+        try:
+            legacy.unlink()
+        except OSError:
+            pass
+
+
+def _numeric(table: pd.DataFrame) -> pd.DataFrame:
+    """Numbers as numbers in Excel (the CSVs are read as text)."""
+
+    out = table.copy()
+    for col in out.columns:
+        conv = pd.to_numeric(out[col], errors="coerce")
+        filled = out[col].astype(str).str.strip() != ""
+        if filled.any() and conv[filled].notna().all():
+            out[col] = conv
+    return out
+
+
+def _histograms_wide(table: pd.DataFrame) -> pd.DataFrame:
+    """One row per direction; per chip an 'Amount' and a 'CODF fit' column."""
+
+    if table.empty:
+        return table
+    t = _numeric(table)
+    t["key"] = t["File"].astype(str) + " | " + t["Field"].astype(str).replace("-", "") + " chip " + t["Chip"].astype(str)
+    t["key"] = t["key"].str.replace(" |  chip", " | chip", regex=False)
+    wide = None
+    for key, g in t.groupby("key", sort=False):
+        part = g[["Direction (deg)", "Amount", "CODF fit"]].rename(
+            columns={"Amount": f"{key} | Amount", "CODF fit": f"{key} | CODF fit"}).set_index("Direction (deg)")
+        wide = part if wide is None else wide.join(part, how="outer")
+    return wide.reset_index() if wide is not None else pd.DataFrame()
+
+
+def write_excel(output_root: Path) -> Path | None:
+    """Measurements.xlsx with one sheet per table. If the file is open in Excel (locked),
+    a time-stamped copy is written instead; the returned path says where."""
+
+    sheets = []
+    for sheet, name in EXCEL_SHEETS:
+        table = load_table(output_root, name)
+        if table.empty:
+            continue
+        table = _histograms_wide(table) if name == HISTOGRAM_TABLE else _numeric(table)
+        sheets.append((sheet, table))
+    if not sheets:
+        return None
+    path = output_dir_for(output_root) / EXCEL_NAME
+    for attempt in (path, path.with_name(f"Measurements_{time.strftime('%Y%m%d_%H%M%S')}.xlsx")):
+        try:
+            with pd.ExcelWriter(attempt, engine="openpyxl") as xw:
+                for sheet, table in sheets:
+                    table.to_excel(xw, sheet_name=sheet, index=False)
+                    ws = xw.sheets[sheet]
+                    ws.freeze_panes = "A2"
+                    for i, col in enumerate(table.columns, start=1):
+                        width = min(48, max(9, len(str(col)) + 2))
+                        ws.column_dimensions[ws.cell(1, i).column_letter].width = width
+            return attempt
+        except PermissionError:
+            LOGGER.warning("%s is open in another program; writing a copy", attempt.name)
+    return None
 
 
 def run_focus_images(
@@ -384,6 +647,7 @@ def run_focus_images(
     should_stop=None,
     analysis=None,
     skip_already_focused: bool = True,
+    fluorescence: str = "max",
 ) -> pd.DataFrame:
     """Make focused images for ``files`` (ND2 or TIFF), optionally followed by analysis
     (chip splitting, epsilon, myotube thickness; see ``analysis.pipeline``).
@@ -403,12 +667,14 @@ def run_focus_images(
     LOGGER.info("Focus engine backend: %s", ops.name)
     rows: list[dict] = []
     done: set[str] = set()
-    tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: []}
+    tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: [],
+                                     HISTOGRAM_TABLE: []}
     for i, path in enumerate(todo, start=1):
         if should_stop is not None and should_stop():
             break
         try:
-            file_rows = process_file(path, out_dir, detail=detail, ops=ops, analysis=analysis)
+            file_rows = process_file(path, out_dir, detail=detail, ops=ops, analysis=analysis,
+                                     fluorescence=fluorescence)
         except Exception as exc:  # a damaged file must never stop the batch
             LOGGER.warning("Could not process %s: %s", path, exc)
             file_rows = [error_row(path, f"{type(exc).__name__}: {exc}")]
@@ -426,4 +692,5 @@ def run_focus_images(
         names = {Path(p).name for p in done}
         for name, trows in tables.items():
             _write_table(output_root, name, trows, names)
+        write_excel(output_root)
     return _write_summary(output_root, rows, done)

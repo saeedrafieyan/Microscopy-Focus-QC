@@ -5,8 +5,8 @@ import os
 QT_BACKEND = os.environ.get("CHIP_FOCUS_QC_QT_API", "pyside6").lower()
 
 if QT_BACKEND == "pyqt6":
-    from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal as Signal
-    from PyQt6.QtGui import QColor, QFont, QPixmap
+    from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, pyqtSignal as Signal
+    from PyQt6.QtGui import QBrush, QColor, QFont, QPen, QPixmap
     from PyQt6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -20,6 +20,7 @@ if QT_BACKEND == "pyqt6":
         QFormLayout,
         QFrame,
         QGraphicsPixmapItem,
+        QGraphicsRectItem,
         QGraphicsScene,
         QGraphicsView,
         QGridLayout,
@@ -47,8 +48,8 @@ if QT_BACKEND == "pyqt6":
     )
 else:
     QT_BACKEND = "PySide6"
-    from PySide6.QtCore import QObject, Qt, QThread, Signal
-    from PySide6.QtGui import QColor, QFont, QPixmap
+    from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal
+    from PySide6.QtGui import QBrush, QColor, QFont, QPen, QPixmap
     from PySide6.QtWidgets import (
         QAbstractItemView,
         QApplication,
@@ -62,6 +63,7 @@ else:
         QFormLayout,
         QFrame,
         QGraphicsPixmapItem,
+        QGraphicsRectItem,
         QGraphicsScene,
         QGraphicsView,
         QGridLayout,

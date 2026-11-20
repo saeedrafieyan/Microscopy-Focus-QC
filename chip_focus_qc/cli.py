@@ -107,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
     focus.add_argument("--no-orientation", action="store_true")
     focus.add_argument("--include-nikon-focused", action="store_true",
                        help="Also use Nikon 'Focused EDF' files (as-is) instead of skipping them.")
+    focus.add_argument("--fluorescence", choices=["max", "edf"], default="max",
+                       help="Fluorescence channels: max = brightest plane per pixel (max projection, "
+                            "default); edf = sharpest plane per pixel, as for brightfield.")
+    focus.add_argument("--epsilon-area", choices=["channel", "whole"], default="channel",
+                       help="Where epsilon is measured: the central channel of each chip (default, "
+                            "automatic) or the whole chip.")
 
     fuse = subparsers.add_parser("fuse", help="Run all-in-focus z-stack fusion.")
     _add_shared_args(fuse)
@@ -195,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         analysis = AnalysisSettings(
             enabled=args.measure, split_chips=not args.no_split, expected_chips=args.chips,
             orientation=not args.no_orientation, thickness=not args.no_thickness,
+            orientation_area=args.epsilon_area,
             analysis_channel=args.channel,
             preprocess=PreprocessSettings(
                 bandpass=not args.no_bandpass, bandpass_large_px=args.bandpass_large,
@@ -210,7 +217,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"        {row['Analysis']}", flush=True)
 
         run_focus_images(files, args.output, detail=args.detail, device=args.device, on_file_done=_progress,
-                         analysis=analysis, skip_already_focused=not args.include_nikon_focused)
+                         analysis=analysis, skip_already_focused=not args.include_nikon_focused,
+                         fluorescence=args.fluorescence)
         return 0
 
     config = _config_from_args(args)
