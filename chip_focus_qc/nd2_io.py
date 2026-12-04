@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as _field
 from itertools import product
 from pathlib import Path
 from typing import Any, Iterator
@@ -101,6 +101,8 @@ class ND2Field:
     num_times: int = 1
     num_positions: int = 1
     _loader: Any = None
+    #: What each channel is (name -> channels.ChannelInfo), read from the file's metadata.
+    channel_info: dict = _field(default_factory=dict)
 
     def load_channel(self, c: int, progress=None) -> np.ndarray:
         """``progress(done, total)`` is called per plane read (when the loader supports it)."""
@@ -154,6 +156,9 @@ def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
         data = _as_lazy_array(nd2_file)
         n_c = sizes.get("C", 1)
         names = _channel_names(nd2_file, n_c)
+        from chip_focus_qc.channels import nd2_channel_info
+
+        info = nd2_channel_info(nd2_file, names)
         try:
             pixel = float(nd2_file.voxel_size().x) or None
         except Exception:
@@ -198,7 +203,7 @@ def iter_nd2_fields(file_path: Path) -> Iterator[ND2Field]:
                     yield ND2Field(
                         file_path=Path(file_path), time_index=t,
                         position_index=p if pos_axis else None, extra_indices=extra,
-                        channel_names=names, num_z=n_z, pixel_size_um=pixel,
+                        channel_names=names, channel_info=info, num_z=n_z, pixel_size_um=pixel,
                         source_dtype=str(nd2_file.dtype), multi_time=sizes.get("T", 1) > 1,
                         multi_position=bool(pos_axis) and sizes.get(pos_axis, 1) > 1,
                         num_times=sizes.get("T", 1), num_positions=sizes.get(pos_axis, 1) if pos_axis else 1,

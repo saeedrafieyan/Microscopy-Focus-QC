@@ -31,6 +31,12 @@ class AnalysisDialog(QDialog):
         self.split.setChecked(s.split_chips)
         self.split.setToolTip("Each chip is saved as its own file (…_chip1_FITC.tif) and measured separately.")
         f.addRow(self.split)
+        self.general = QCheckBox("Nuclei and stained area (count, density, % area, fusion index)")
+        self.general.setChecked(s.general)
+        self.general.setToolTip("Counts nuclei in the nuclear stain (DAPI / Hoechst) and measures the share of the "
+                                "area covered by the myosin (or other) stain\nand the share of nuclei inside it "
+                                "(fusion index). Channels are recognised from the file's metadata.")
+        f.addRow(self.general)
         self.orientation = QCheckBox("Orientation of myotubes (Directionality → ε)")
         self.orientation.setChecked(s.orientation)
         f.addRow(self.orientation)
@@ -113,6 +119,7 @@ class AnalysisDialog(QDialog):
             expected_chips=current.expected_chips, orientation=self.orientation.isChecked(),
             orientation_area=self.area.currentData(),
             thickness=self.thickness.isChecked(), thickness_brightfield=self.thickness_bf.isChecked(),
+            general=self.general.isChecked(),
             analysis_channel=self.channel.currentData(),
             preprocess=pre,
         )

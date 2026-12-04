@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 
 from chip_focus_qc import __version__
+from chip_focus_qc.channels import infos_from_json, infos_to_json
 from chip_focus_qc.core.depth_edf import EDFResult, depth_map_edf, max_projection, select_backend
 from chip_focus_qc.nd2_io import ND2Field, is_already_focused, iter_nd2_fields  # noqa: F401
 
@@ -37,7 +38,8 @@ FOCUSED_DIR = "Focused images"
 DETAILS_DIR = "_details"
 SUMMARY_NAME = "summary.csv"
 
-DETAIL_LEVELS = {"standard": "Standard (recommended)", "maximum": "Maximum detail"}
+DETAIL_LEVELS = {"maximum": "Maximum detail (recommended)", "standard": "Standard (a little faster)"}
+DEFAULT_DETAIL = "maximum"
 
 #: How fluorescence channels are combined. Brightfield always uses the depth map.
 FLUORESCENCE_METHODS = {
@@ -58,7 +60,7 @@ SUMMARY_COLUMNS = [
     "composite_png", "channel_pngs", "channel_tifs", "best_plane_pngs",
     "best_plane_composite_png", "depth_pngs", "file_path", "software_version",
     "Analysis", "chips_overlay_png", "chip_files", "composite_tif", "fluorescence_method",
-    "directionality_png", "thickness_png", "image_base",
+    "directionality_png", "thickness_png", "image_base", "channel_info", "general_png",
 ]
 
 #: Analysis tables (one row per chip / per myotube), merged across runs by file name.
@@ -67,9 +69,11 @@ EPSILON_TABLE = "epsilon_summary.csv"
 THICKNESS_TABLE = "myotube_thickness_summary.csv"
 THICKNESS_ALL_TABLE = "myotube_thickness_all.csv"
 HISTOGRAM_TABLE = "directionality_histograms.csv"
+GENERAL_TABLE = "nuclei_and_area.csv"
 TABLES_DIR = "tables"
 EXCEL_NAME = "Measurements.xlsx"
 EXCEL_SHEETS = [  # (sheet name, table)
+    ("Nuclei and area", GENERAL_TABLE),
     ("Epsilon", EPSILON_TABLE),
     ("Thickness per chip", THICKNESS_TABLE),
     ("Thickness all myotubes", THICKNESS_ALL_TABLE),
@@ -82,29 +86,48 @@ QUALITY_ORDER = {"Could not read": 3, "Check": 2, "Good": 1, "Single plane": 0}
 # --------------------------------------------------------------------------- colours
 
 
-def channel_color(name: str) -> tuple[float, float, float] | None:
-    """RGB colour for a channel in composites; None = grey (transmitted light)."""
+def channel_color(name: str, infos: dict | None = None) -> tuple[float, float, float] | None:
+    """RGB colour for a channel in composites; None = grey (transmitted light).
+    ``infos``: what the file says about its channels (see ``chip_focus_qc.channels``);
+    without it, or for channels it does not know, the name is used."""
 
-    n = name.lower()
-    if any(k in n for k in ("dapi", "hoechst", "blue", "405")):
-        return (0.0, 0.35, 1.0)
-    if any(k in n for k in ("fitc", "gfp", "488", "myosin", "green", "alexa 488", "af488")):
-        return (0.0, 1.0, 0.0)
-    if any(k in n for k in ("tritc", "cy3", "rfp", "mcherry", "561", "568", "594", "red", "texas")):
-        return (1.0, 0.0, 0.0)
-    if any(k in n for k in ("cy5", "647", "far red", "640")):
-        return (1.0, 0.0, 1.0)
-    return None  # DIASCOPIC / brightfield / phase contrast
+    from chip_focus_qc.channels import info_for
+
+    return info_for(name, infos).color
 
 
-def is_transmitted(name: str) -> bool:
-    """Brightfield / phase / DIC (DIASCOPIC in Nikon files): shown in grey."""
+def is_transmitted(name: str, infos: dict | None = None) -> bool:
+    """Brightfield / phase / DIC: shown in grey and focused with the depth-map method."""
 
-    return channel_color(name) is None
+    from chip_focus_qc.channels import info_for
+
+    return info_for(name, infos).transmitted
+
+
+def image_padding(image: np.ndarray) -> np.ndarray | None:
+    """Pixels outside the recorded area (exactly the minimum value, e.g. 0 where a stitched or
+    cropped image was padded), or None when there is no such area."""
+
+    from scipy import ndimage
+
+    pad = image == image.min()
+    if not 0.002 < float(pad.mean()) < 0.95:
+        return None
+    # Solid blocks touching the border only; scattered dark pixels in a dim image are not padding.
+    pad = ndimage.binary_opening(pad, structure=np.ones((5, 5), bool))
+    lab, n = ndimage.label(pad)
+    if n == 0:
+        return None
+    border = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    pad = np.isin(lab, border[border > 0])
+    return pad if 0.002 < float(pad.mean()) < 0.95 else None
 
 
 def _display_range(image: np.ndarray, transmitted: bool) -> tuple[float, float]:
     sub = image[:: max(1, image.shape[0] // 1024), :: max(1, image.shape[1] // 1024)]
+    pad = image_padding(sub)
+    if pad is not None:  # black padding must not set the black level
+        sub = sub[~pad]
     lo, hi = np.percentile(sub, (0.5, 99.5) if transmitted else (0.5, 99.8))
     return float(lo), float(max(hi, lo + 1e-6))
 
@@ -113,15 +136,17 @@ def _to_unit(image: np.ndarray, lo: float, hi: float) -> np.ndarray:
     return np.clip((image.astype(np.float32) - lo) / (hi - lo), 0.0, 1.0)
 
 
-def make_composite(channels: list[tuple[str, np.ndarray, tuple[float, float]]]) -> np.ndarray:
-    """Additive colour merge; transmitted-light channels form a dimmed grey base."""
+def make_composite(channels: list[tuple[str, np.ndarray, tuple[float, float]]],
+                   infos: dict | None = None) -> np.ndarray:
+    """Additive colour merge; transmitted-light channels form a dimmed grey base.
+    ``infos``: channel metadata from the file (see ``channel_color``)."""
 
     h, w = channels[0][1].shape
     rgb = np.zeros((h, w, 3), dtype=np.float32)
-    has_fluor = any(channel_color(n) is not None for n, _, _ in channels)
+    has_fluor = any(channel_color(n, infos) is not None for n, _, _ in channels)
     for name, image, (lo, hi) in channels:
         unit = _to_unit(image, lo, hi)
-        color = channel_color(name)
+        color = channel_color(name, infos)
         if color is None:
             rgb += unit[..., None] * (0.6 if has_fluor else 1.0)
         else:
@@ -166,14 +191,14 @@ def _lut(color: tuple[float, float, float] | None) -> np.ndarray:
 
 
 def save_composite_tiff(channels: list[tuple[str, np.ndarray]], path: Path, source_dtype: str,
-                        pixel_size_um: float | None) -> bool:
+                        pixel_size_um: float | None, infos: dict | None = None) -> bool:
     """Fluorescence channels as one ImageJ multi-channel composite (opens in Fiji in colour,
     like Image > Color > Merge Channels). Values are unchanged; brightfield is left out.
     Returns False when there is nothing to merge."""
 
     import tifffile
 
-    fluor = [(n, img) for n, img in channels if not is_transmitted(n)]
+    fluor = [(n, img) for n, img in channels if not is_transmitted(n, infos)]
     if not fluor or len(channels) < 2:
         return False
     dtype = source_dtype if source_dtype in ("uint8", "uint16") else "uint16"
@@ -183,7 +208,7 @@ def save_composite_tiff(channels: list[tuple[str, np.ndarray]], path: Path, sour
     for _, img in fluor:
         ranges += list(_display_range(img, False))
     meta = {"axes": "CYX", "mode": "composite", "Labels": [n for n, _ in fluor],
-            "LUTs": [_lut(channel_color(n)) for n, _ in fluor], "Ranges": tuple(ranges)}
+            "LUTs": [_lut(channel_color(n, infos)) for n, _ in fluor], "Ranges": tuple(ranges)}
     kwargs = {}
     if pixel_size_um:
         kwargs["resolution"] = (1.0 / pixel_size_um, 1.0 / pixel_size_um)
@@ -290,6 +315,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         if progress is not None:
             progress(min(1.0, max(0.0, fraction)), text)
 
+    infos = dict(getattr(field, "channel_info", None) or {})
     per_channel = []
     for c, name in enumerate(field.channel_names):
         lo = focus_share * c / n_ch
@@ -300,7 +326,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
                 lo + 0.4 * span * d / max(t, 1), f"{name}: reading plane {d} of {t}"))
         plane_cb = (lambda d, t, lo=lo, span=span, name=name: _report(
             lo + span * (0.4 + 0.6 * d / max(t, 1)), f"{name}: focusing plane {d} of {t}"))
-        if fluorescence == "max" and not is_transmitted(name) and stack.shape[0] > 1:
+        if fluorescence == "max" and not is_transmitted(name, infos) and stack.shape[0] > 1:
             r = max_projection(stack, ops=ops, progress=plane_cb)
             v = judge_projection(r, stack.shape[0])
         else:
@@ -317,7 +343,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     jobs = []  # file writing runs in parallel (compression releases the GIL)
     for name, r, v, final, num_z in per_channel:
         tag = f"{base}_{_safe(name)}"
-        transmitted = is_transmitted(name)
+        transmitted = is_transmitted(name, infos)
         rng = _display_range(final, transmitted)
         tif = out_dir / f"{tag}.tif"
         png = out_dir / f"{tag}.png"
@@ -338,14 +364,15 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     composite_png = best_composite_png = composite_tif = ""
     if len(per_channel) > 1:
         ctif = out_dir / f"{base}_composite.tif"
-        if any(not is_transmitted(n) for n, _, _ in comp_final):
+        if any(not is_transmitted(n, infos) for n, _, _ in comp_final):
             composite_tif = str(ctif)
             jobs.append((save_composite_tiff, [(n, f) for n, f, _ in comp_final], ctif, field.source_dtype,
-                         field.pixel_size_um))
+                         field.pixel_size_um, infos))
         composite_png = str(out_dir / f"{base}_composite.png")
-        jobs.append((lambda items, path: _save_png(make_composite(items), path), comp_final, Path(composite_png)))
+        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path), comp_final,
+                     Path(composite_png)))
         best_composite_png = str(details / f"{base}_composite_best_plane.png")
-        jobs.append((lambda items, path: _save_png(make_composite(items), path), comp_best,
+        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path), comp_best,
                      Path(best_composite_png)))
     _run_jobs(jobs)
 
@@ -361,7 +388,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         field_label.append(f"Time point {field.time_index + 1} of {field.num_times}")
     field_text = ", ".join(field_label) or "-"
     extra: dict = {"Analysis": "", "chips_overlay_png": "", "chip_files": "", "directionality_png": "",
-                   "thickness_png": ""}
+                   "thickness_png": "", "general_png": ""}
     tables: dict = {}
     if analysis is not None and analysis.enabled:
         from chip_focus_qc.analysis.pipeline import analyze_image
@@ -371,20 +398,22 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             file_name=field.file_path.name, base=base, field_label=field_text,
             channels=[(name, final) for name, _, _, final, _ in per_channel],
             pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
-            out_dir=out_dir, settings=analysis, areas=areas,
+            out_dir=out_dir, settings=analysis, areas=areas, infos=infos,
             progress=lambda f, t: _report(focus_share + 0.03 + (0.97 - focus_share) * f, t),
         )
         extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
                  "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
-                 "thickness_png": res["thickness_png"]}
+                 "thickness_png": res["thickness_png"], "general_png": res["general_png"]}
         tables = {EPSILON_TABLE: res["epsilon_rows"], THICKNESS_TABLE: res["thickness_rows"],
-                  THICKNESS_ALL_TABLE: res["thickness_all"], HISTOGRAM_TABLE: res["histogram_rows"]}
+                  THICKNESS_ALL_TABLE: res["thickness_all"], HISTOGRAM_TABLE: res["histogram_rows"],
+                  GENERAL_TABLE: res["general_rows"]}
     return {
         **extra,
         "_tables": tables,
         "File": field.file_path.name,
         "Field": field_text,
         "Channels": ", ".join(field.channel_names),
+        "channel_info": json.dumps(infos_to_json(infos)) if infos else "",
         "Planes": num_z,
         "Result": next(iter(results)) if len(results) == 1 else "Mixed (see note)",
         "Quality": v_w.quality,
@@ -431,7 +460,7 @@ def iter_fields(path: Path):
     return iter_tiff_fields(Path(path)) if is_tiff(path) else iter_nd2_fields(Path(path))
 
 
-def process_file(path: Path, out_dir: Path, *, detail: str = "standard", ops=None, analysis=None,
+def process_file(path: Path, out_dir: Path, *, detail: str = DEFAULT_DETAIL, ops=None, analysis=None,
                  fluorescence: str = "max", progress=None) -> list[dict]:
     """``progress(fraction, text)``: progress within the current field (fields are not counted
     in advance, so multi-position files restart the fraction per field)."""
@@ -518,7 +547,7 @@ def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
     out_dir = output_dir_for(output_root)
     areas = load_areas(output_root)
     tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: [],
-                                     HISTOGRAM_TABLE: []}
+                                     HISTOGRAM_TABLE: [], GENERAL_TABLE: []}
     updated = []
     for row in rows:
         tifs = _json_dict(row.get("channel_tifs"))
@@ -535,17 +564,19 @@ def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
         res = analyze_image(
             file_name=str(row.get("File")), base=base, field_label=str(row.get("Field", "-")),
             channels=channels, pixel_size_um=pixel, source_dtype=dtype, out_dir=out_dir,
-            settings=analysis, areas=areas.get(base),
+            settings=analysis, areas=areas.get(base), infos=infos_from_json(_json_dict(row.get("channel_info"))),
         )
         new = dict(row)
         new.update({"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
                     "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
-                    "thickness_png": res["thickness_png"], "image_base": base, "software_version": __version__})
+                    "thickness_png": res["thickness_png"], "general_png": res["general_png"], "image_base": base,
+                    "software_version": __version__})
         updated.append(new)
         tables[EPSILON_TABLE] += res["epsilon_rows"]
         tables[THICKNESS_TABLE] += res["thickness_rows"]
         tables[THICKNESS_ALL_TABLE] += res["thickness_all"]
         tables[HISTOGRAM_TABLE] += res["histogram_rows"]
+        tables[GENERAL_TABLE] += res["general_rows"]
     names = {str(r.get("File")) for r in rows}
     for name, trows in tables.items():
         _write_table(output_root, name, trows, names)
@@ -692,7 +723,7 @@ def run_focus_images(
     files: list[Path],
     output_root: Path,
     *,
-    detail: str = "standard",
+    detail: str = DEFAULT_DETAIL,
     device: str = "auto",
     on_file_done=None,
     should_stop=None,
@@ -721,7 +752,7 @@ def run_focus_images(
     rows: list[dict] = []
     done: set[str] = set()
     tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: [],
-                                     HISTOGRAM_TABLE: []}
+                                     HISTOGRAM_TABLE: [], GENERAL_TABLE: []}
     for i, path in enumerate(todo, start=1):
         if should_stop is not None and should_stop():
             break

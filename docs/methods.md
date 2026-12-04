@@ -5,7 +5,7 @@ Draft text for the Materials and Methods section. Fill in the bracketed items.
 ## Image processing and quantification of myotube alignment and thickness
 
 Z-stacks were acquired on a Nikon [microscope, objective, z-step] and processed with
-custom Python software (Microscopy-Focus-QC v0.4.1, available [on request / at URL]).
+custom Python software (Microscopy-Focus-QC v0.4.2, available [on request / at URL]).
 Fluorescence z-stacks were combined by maximum-intensity projection. Brightfield
 all-in-focus images were generated from each z-stack by per-pixel depth selection:
 for every pixel and z-plane, a local focus measure (energy of the Laplacian of the
@@ -16,7 +16,21 @@ the smoothed depth by linear interpolation between the two nearest planes, prese
 original 16-bit intensities. For large images the depth map was estimated on a 2-4x binned
 copy and interpolated back to full resolution. Each channel was processed independently. Images containing
 several chips were divided into one image per chip by detecting the separate tissue
-regions, and every chip and channel was saved as a separate file.
+regions, and every chip and channel was saved as a separate file. The identity of each
+channel (fluorescence or transmitted light, display colour, nuclear stain) was taken from
+the acquisition metadata stored in the image files (modality and excitation/emission
+wavelengths).
+
+Nuclei were counted in the nuclear stain [DAPI / Hoechst]: the image was band-pass filtered
+with a difference of Gaussians matched to a nucleus radius of 5 µm (σ ≈ 3.5 µm and 15 µm),
+and nuclei were detected as local maxima at least 4.5 µm apart and above the image noise
+level (median + 2 robust standard deviations of the filtered image). Nuclear density was
+expressed per mm² of analysed area. The myosin-positive area was obtained by Otsu
+thresholding of the lightly smoothed (σ = 1.5 µm) myosin image, excluding objects smaller
+than 50 µm², and expressed as a percentage of the analysed area. The fusion index was
+calculated as the percentage of nuclei located within the myosin-positive area. Padding
+outside the recorded field was excluded. Because nuclei overlapping in the projection of a
+3D tissue are counted once, nuclear counts in thick constructs are a lower bound.
 
 Myotube orientation was quantified on the myosin channel within the central channel of
 each chip (the narrow region between the two wells, detected automatically from the tissue

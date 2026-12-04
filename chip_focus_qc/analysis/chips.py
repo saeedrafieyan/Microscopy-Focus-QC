@@ -38,7 +38,7 @@ class Chip:
         return image[self.y0:self.y1, self.x0:self.x1]
 
 
-def _tissue_signal(channels: list[tuple[str, np.ndarray]], step: int) -> np.ndarray:
+def _tissue_signal(channels: list[tuple[str, np.ndarray]], step: int, infos: dict | None = None) -> np.ndarray:
     from scipy import ndimage
 
     from chip_focus_qc.focus_images import is_transmitted
@@ -46,7 +46,7 @@ def _tissue_signal(channels: list[tuple[str, np.ndarray]], step: int) -> np.ndar
     layers = []
     for name, img in channels:
         small = np.asarray(img, dtype=np.float32)[::step, ::step]
-        if is_transmitted(name):
+        if is_transmitted(name, infos):
             sm = ndimage.gaussian_filter(small, 1.0)
             small = np.sqrt(np.maximum(ndimage.uniform_filter(sm * sm, 9) - ndimage.uniform_filter(sm, 9) ** 2, 0))
         lo, hi = np.percentile(small, (1, 99.5))
@@ -133,10 +133,10 @@ def _split_by_profile(mask: np.ndarray, expected: int) -> list[list[int]]:
     return boxes
 
 
-def _all_transmitted(channels: list[tuple[str, np.ndarray]]) -> bool:
+def _all_transmitted(channels: list[tuple[str, np.ndarray]], infos: dict | None = None) -> bool:
     from chip_focus_qc.focus_images import is_transmitted
 
-    return all(is_transmitted(n) for n, _ in channels)
+    return all(is_transmitted(n, infos) for n, _ in channels)
 
 
 def _brightfield_objects(image: np.ndarray, step: int, px: float) -> np.ndarray:
@@ -258,6 +258,7 @@ def detect_chips(
     channels: list[tuple[str, np.ndarray]],
     pixel_size_um: float | None = None,
     expected: int | None = None,
+    infos: dict | None = None,
 ) -> list[Chip]:
     """Return the chips found in an image (always at least one: the whole image)."""
 
@@ -269,7 +270,7 @@ def detect_chips(
         return whole
     step = max(1, int(np.ceil(max(h, w) / MAX_DIM)))
     px = (pixel_size_um or 0.74) * step  # um per downsampled pixel
-    if _all_transmitted(channels):
+    if _all_transmitted(channels, infos):
         obj = _brightfield_objects(channels[0][1], step, px)
         boxes = _brightfield_chips(obj, px)
         if boxes and (not expected or len(boxes) >= expected):
@@ -277,7 +278,7 @@ def detect_chips(
                 sizes = [(b[1] - b[0]) * (b[3] - b[2]) for b in boxes]
                 boxes = [boxes[i] for i in np.argsort(sizes)[::-1][:expected]]
             return _number_chips(boxes, step, px, h, w)
-    sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
+    sig = ndimage.gaussian_filter(_tissue_signal(channels, step, infos), max(1.0, 8.0 / px))
     mask = sig > _otsu(sig)
     r = max(1, int(round(12.0 / px)))
     mask = ndimage.binary_closing(mask, structure=np.ones((2 * r + 1, 2 * r + 1)), border_value=0)
@@ -335,6 +336,7 @@ def central_channel_box(
     pixel_size_um: float | None = None,
     *,
     object_mask: tuple[np.ndarray, int] | None = None,
+    infos: dict | None = None,
 ) -> tuple[int, int, int, int] | None:
     """Area of interest for orientation in one chip: the narrow channel between the two
     wells (the "bridge" of a dumbbell-shaped chip), as (x0, y0, x1, y1) in chip pixels.
@@ -354,10 +356,10 @@ def central_channel_box(
     if object_mask is not None:
         mask, step = object_mask
         mask = np.asarray(mask, bool)
-    elif _all_transmitted(channels):
+    elif _all_transmitted(channels, infos):
         mask = _brightfield_objects(channels[0][1], step, px)
     else:
-        sig = ndimage.gaussian_filter(_tissue_signal(channels, step), max(1.0, 8.0 / px))
+        sig = ndimage.gaussian_filter(_tissue_signal(channels, step, infos), max(1.0, 8.0 / px))
         if float(np.ptp(sig)) <= 0:
             return None
         mask = sig > _otsu(sig)

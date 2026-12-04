@@ -10,13 +10,21 @@ import json
 from pathlib import Path
 
 SETTINGS_PATH = Path.home() / ".microscopy_focus_qc.json"
-DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "standard", "analysis": ""}
+#: Bumped when a default changes, so old saved values are updated once (2: "maximum" detail).
+SETTINGS_VERSION = "2"
+DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "maximum", "analysis": "",
+            "fluorescence": "max", "settings_version": SETTINGS_VERSION}
 
 
 def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        return {**DEFAULTS, **{k: data.get(k, v) for k, v in DEFAULTS.items()}}
+        out = {**DEFAULTS, **{k: data.get(k, v) for k, v in DEFAULTS.items()}}
+        if str(data.get("settings_version", "")) != SETTINGS_VERSION:
+            # Before version 2 "standard" was saved for everyone (it was the default).
+            out["detail"] = DEFAULTS["detail"]
+            out["settings_version"] = SETTINGS_VERSION
+        return out
     except Exception:
         return dict(DEFAULTS)
 

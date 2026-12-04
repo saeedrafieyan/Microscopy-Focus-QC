@@ -204,3 +204,34 @@ def test_thickness_on_brightfield_is_optional(tmp_path):
         rows[on] = res["thickness_rows"]
     assert rows[True] and not rows[False]
     assert AnalysisSettings.from_dict({}).thickness_brightfield  # on by default
+
+
+def test_nuclei_count_area_and_fusion_index():
+    from chip_focus_qc.analysis.general import measure_general
+
+    rng = np.random.default_rng(5)
+    px = 1.0
+    h = w = 400
+    dapi = rng.normal(100, 8, (h, w)).astype(np.float32)
+    myo = rng.normal(100, 8, (h, w)).astype(np.float32)
+    myo[:, :200] += 900  # left half stained
+    yy, xx = np.mgrid[0:h, 0:w]
+    centres = [(y, x) for y in range(30, 380, 40) for x in range(30, 380, 40)]  # 9 x 9 = 81 nuclei
+    for y, x in centres:
+        dapi += 1500 * np.exp(-((yy - y) ** 2 + (xx - x) ** 2) / (2 * 3.5 ** 2))
+    g = measure_general(("DAPI", dapi), ("Myosin", myo), px)
+    row = g.row()
+    assert abs(row["Nuclei"] - 81) <= 2
+    assert abs(row["Positive area (%)"] - 50) < 3
+    inside = sum(1 for _, x in centres if x < 200)
+    assert abs(row["Fusion index (%)"] - 100 * inside / 81) < 4
+
+
+def test_general_measurements_in_tables(tmp_path):
+    src = tmp_path / "chips.tif"
+    three_chip_stack(src)
+    run_focus_images([src], tmp_path, device="numpy",
+                     analysis=AnalysisSettings(enabled=True, expected_chips=3, thickness=False))
+    t = load_table(tmp_path, "nuclei_and_area.csv")
+    assert len(t) == 3 and (t["Nuclei channel"] == "DAPI").all() and (t["Signal channel"] == "FITC").all()
+    assert (t["Positive area (%)"].astype(float) > 0).all()

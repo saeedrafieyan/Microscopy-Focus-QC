@@ -12,7 +12,7 @@ from pathlib import Path
 import pandas as pd
 
 from chip_focus_qc.focus_images import (
-    EPSILON_TABLE, EXCEL_NAME, THICKNESS_TABLE, load_summary, load_table, output_dir_for,
+    EPSILON_TABLE, EXCEL_NAME, GENERAL_TABLE, THICKNESS_TABLE, load_summary, load_table, output_dir_for,
 )
 from chip_focus_qc.gui.qt_compat import (
     QAbstractItemView, QButtonGroup, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QSplitter, QStyleFactory, Qt,
@@ -20,9 +20,9 @@ from chip_focus_qc.gui.qt_compat import (
 )
 from chip_focus_qc.gui.widgets import ImageView
 
-VIEWS = ("Directionality", "Thickness", "Chips")
-COLUMNS = ["File", "Field", "Chip", "ε", "Angle (°)", "Fit R²", "ε area", "Myotubes", "Mean thickness",
-           "Median thickness"]
+VIEWS = ("Directionality", "Thickness", "Nuclei & area", "Chips")
+COLUMNS = ["File", "Field", "Chip", "Nuclei", "Nuclei/mm²", "Positive area", "Fusion index", "ε", "Angle (°)",
+           "Fit R²", "ε area", "Myotubes", "Mean thickness", "Median thickness"]
 
 
 def session_table(output_root: Path, files: set[str]) -> pd.DataFrame:
@@ -32,6 +32,20 @@ def session_table(output_root: Path, files: set[str]) -> pd.DataFrame:
     thick = load_table(output_root, THICKNESS_TABLE)
     keys = ["File", "Field", "Chip"]
     parts = []
+    gen = load_table(output_root, GENERAL_TABLE)
+    if not gen.empty:
+        g = gen[gen["File"].isin(files)].copy()
+
+        def _pct(col: str) -> pd.Series | str:
+            if col not in g.columns:
+                return ""
+            return g[col].map(lambda v: f"{v} %" if str(v) not in ("", "nan") else "")
+
+        g["Nuclei"] = g["Nuclei"] if "Nuclei" in g.columns else ""
+        g["Nuclei/mm²"] = g["Nuclei per mm²"] if "Nuclei per mm²" in g.columns else ""
+        g["Positive area"] = _pct("Positive area (%)")
+        g["Fusion index"] = _pct("Fusion index (%)")
+        parts.append(g[keys + ["Nuclei", "Nuclei/mm²", "Positive area", "Fusion index"]])
     if not eps.empty:
         e = eps[eps["File"].isin(files)].copy()
         e = e.rename(columns={"Epsilon": "ε", "Preferred angle (deg)": "Angle (°)", "Fit R2": "Fit R²",
@@ -187,7 +201,7 @@ class SessionResultsWindow(QDialog):
         row = hit.iloc[0].to_dict()
         view = self.view_group.checkedButton().text() if self.view_group.checkedButton() else VIEWS[0]
         col = {"Directionality": "directionality_png", "Thickness": "thickness_png",
-               "Chips": "chips_overlay_png"}[view]
+               "Nuclei & area": "general_png", "Chips": "chips_overlay_png"}[view]
         path = row.get(col) or ""
         return (Path(path) if path else None), f"{view} · {file}" + (f" · {field}" if field not in ("-", "") else "")
 

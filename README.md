@@ -75,25 +75,32 @@ sharpest plane. Fluorescence (especially confocal) is, by default, combined like
 *Z Project › Max Intensity*: each pixel keeps its brightest value. This avoids dark holes
 inside smooth, bright myotubes. The old method is still available under *Fluorescence*.
 
-**Measuring myotube orientation (ε) and thickness**
+**Measuring nuclei, stained area, myotube orientation (ε) and thickness**
 
 The program reads `.nd2` and `.tif`/`.tiff` files (single images, multi-channel and
-multi-page stacks, z-stacks). To measure:
+multi-page stacks, z-stacks). **What each channel is comes from the file itself**, not
+from its name: whether it is fluorescence or brightfield, its colour (as set on the
+microscope, e.g. a TRITC channel shown in green), and whether it is a nuclear stain
+(DAPI/Hoechst, from its excitation/emission wavelengths). ND2 files always carry this;
+for TIFFs it is read from OME or ImageJ metadata, and only when a file has none are
+channel names used (DAPI, FITC, TRITC/TRTC, Cy5, …). To measure:
 
-1. Tick **Also measure orientation (ε) and myotube thickness**.
+1. Tick **Also measure: nuclei, stained area, orientation (ε), thickness** (on by default).
 2. Set **Chips per image** (e.g. **3** if every image shows three chips). *Automatic*
    finds the separate tissue regions itself.
 3. Press **Make focused images**. Click a file, then:
    - **Chips** shows how the image was split (numbered left to right, as in the tables) and,
      in cyan, the area where ε was measured;
    - **Directionality** shows the histogram and ε fit of every chip;
-   - **Thickness** shows which myotubes were measured.
+   - **Thickness** shows which myotubes were measured;
+   - **Nuclei & area** shows the nuclei found (magenta inside the stained area, white
+     outside) and the stained (myosin-positive) area outlined in yellow.
 4. **Area for ε.** By default ε is measured in the **central channel** of each chip (the
    narrow part between the two wells), found automatically; if a chip has no clear
    narrowing, the whole chip is used. To choose the area yourself, press **▭ Draw area**,
    drag a rectangle (one per chip) and press **↻ Measure again** (the focused images are
    reused, so this takes seconds). **Clear drawn areas** goes back to automatic.
-5. **📊 Results of this session** (top right) lists ε and thickness of every chip measured
+5. **📊 Results of this session** (top right) lists nuclei, stained area, fusion index, ε and thickness of every chip measured
    since the program was started, with its charts. **Open in new window** (or double-click
    a row) keeps a chart open, so several images can be compared side by side.
 
@@ -110,6 +117,7 @@ measured in this folder; re-measured images replace their old rows):
 
 | Sheet / file | Contents |
 |------|----------|
+| **Nuclei and area** | **One row per chip:** number of **nuclei** and nuclei per mm² (nuclear stain), **positive area** (% of the area covered by the myosin or other stain) and its mean intensity, and the **fusion index** (% of nuclei inside the stained area). Works for any sample with a nuclear and/or a cytoplasmic stain. |
 | **Epsilon** | **One row per chip:** file, chip, channel, **ε**, preferred angle θ₀, fit R², Fiji-style Gaussian fit values, the area used (automatic channel / drawn / whole chip), steps and parameters. |
 | **Thickness per chip** | Number of myotubes measured, **mean**, median, SD, min and max thickness (µm). |
 | **Thickness all myotubes** | **Every measured myotube:** file, chip, myotube number, thickness and length (µm). |
@@ -131,9 +139,9 @@ the Materials and Methods section is in [docs/methods.md](docs/methods.md).
 python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 ```
 
-Add `--detail maximum` for finer structures, `--device cpu` to avoid the graphics card.
-Add `--measure --chips 3` to also split chips and measure ε and thickness
-(`--no-bandpass`, `--no-equalize`, `--no-thickness`, `--no-thickness-brightfield`, `--channel FITC`,
+Maximum detail is the default (`--detail standard` is a little faster); `--device cpu` avoids the graphics card.
+Add `--measure --chips 3` to also split chips and measure nuclei, stained area, ε and thickness
+(`--no-nuclei`, `--no-bandpass`, `--no-equalize`, `--no-thickness`, `--no-thickness-brightfield`, `--channel FITC`,
 `--epsilon-area whole` adjust it). `--fluorescence edf` uses the sharpest-plane method for
 fluorescence too.
 

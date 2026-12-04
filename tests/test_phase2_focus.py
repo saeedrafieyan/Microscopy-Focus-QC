@@ -205,3 +205,51 @@ def test_positions_are_labelled_one_based(tmp_path, monkeypatch):
     table = run_focus_images([path], tmp_path, device="numpy")
     assert list(table["Field"]) == ["Position 1 of 3", "Position 2 of 3", "Position 3 of 3"]
     assert (tmp_path / FOCUSED_DIR / "multi_Pos2_DIASCOPIC.tif").exists()
+
+
+
+def test_file_metadata_wins_over_the_channel_name():
+    from chip_focus_qc.analysis.pipeline import nuclear_channel, pick_analysis_channel
+    from chip_focus_qc.channels import ChannelInfo
+
+    # Maede's files: TRITC shown in green; Masha's: "TRTC" (typo) is fluorescence, orange in NIS.
+    infos = {"TRITC_Cicero_SB": ChannelInfo(False, (0.0, 1.0, 0.0), False, 561, 595, "file"),
+             "DAPI_Cicero_SB1": ChannelInfo(False, (0.07, 0.04, 1.0), True, 365, 438, "file"),
+             "Odd name": ChannelInfo(True, None, False, source="file")}
+    assert channel_color("TRITC_Cicero_SB") == (1.0, 0.0, 0.0)  # name only
+    assert channel_color("TRITC_Cicero_SB", infos) == (0.0, 1.0, 0.0)
+    rgb = make_composite([("TRITC_Cicero_SB", np.ones((4, 4)), (0.0, 1.0))], infos)
+    assert rgb[0, 0, 1] == 1.0 and rgb[0, 0, 0] == 0.0
+    assert channel_color("Odd name", infos) is None
+    names = ["DAPI_Cicero_SB1", "TRITC_Cicero_SB"]
+    assert pick_analysis_channel(names, "auto", infos) == "TRITC_Cicero_SB"
+    assert nuclear_channel(names, infos) == "DAPI_Cicero_SB1"
+    assert channel_color("TRTC_SD_Chips") == (1.0, 0.0, 0.0)  # typo understood even without metadata
+
+
+def test_tiff_channel_metadata(tmp_path):
+    import tifffile
+
+    from chip_focus_qc.tiff_io import iter_tiff_fields
+
+    data = np.zeros((3, 64, 64), np.uint16)
+    ramp = np.arange(256, dtype=np.uint8)
+    luts = [np.stack([ramp * 0, ramp * 0, ramp]), np.stack([ramp, ramp * 0, ramp * 0]), np.stack([ramp] * 3)]
+    p = tmp_path / "ij.tif"
+    tifffile.imwrite(p, data, imagej=True, metadata={"axes": "CYX", "mode": "composite", "LUTs": luts,
+                                                     "Labels": ["C1", "C2", "C3"]})
+    info = next(iter_tiff_fields(p)).channel_info
+    assert info["C1"].color == (0.0, 0.0, 1.0) and info["C2"].color == (1.0, 0.0, 0.0)
+    assert info["C3"].transmitted and not info["C1"].transmitted
+
+    p = tmp_path / "ome.ome.tif"
+    tifffile.imwrite(p, data, photometric="minisblack", metadata={"axes": "CYX", "Channel": {"Name": ["Nuclei", "Myo", "Trans"]}})
+    xml = tifffile.TiffFile(p).ome_metadata
+    for name, extra in (("Nuclei", 'ExcitationWavelength="405" EmissionWavelength="450" IlluminationType="Epifluorescence"'),
+                        ("Myo", 'EmissionWavelength="520" IlluminationType="Epifluorescence" Color="16711935"'),
+                        ("Trans", 'IlluminationType="Transmitted"')):
+        xml = xml.replace(f'Name="{name}"', f'Name="{name}" {extra}')
+    tifffile.imwrite(p, data, photometric="minisblack", description=xml.encode(), metadata=None)
+    info = next(iter_tiff_fields(p)).channel_info
+    assert info["Nuclei"].nuclear and not info["Myo"].nuclear and info["Trans"].transmitted
+    assert info["Myo"].color == (0.0, 1.0, 0.0)

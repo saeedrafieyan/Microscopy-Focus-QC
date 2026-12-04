@@ -173,16 +173,19 @@ def read_tiff(file_path: Path) -> tuple[np.ndarray, list[str], float | None, str
             if min(arr.shape[-2:]) < MIN_SIDE:
                 raise ValueError(f"the image is only {arr.shape[-2]} x {arr.shape[-1]} pixels ({problem})")
         names = _channel_names(tif, arr.shape[2], rgb)
+        from chip_focus_qc.channels import tiff_channel_info
+
+        info = tiff_channel_info(tif, names, bool(rgb))
     dtype = str(arr.dtype)
     if dtype == "bool":
         arr = arr.astype(np.uint8)
         dtype = "uint8"
-    return arr, names, pixel, dtype
+    return arr, names, pixel, dtype, info
 
 
 def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
     file_path = Path(file_path)
-    arr, names, pixel, dtype = read_tiff(file_path)
+    arr, names, pixel, dtype, info = read_tiff(file_path)
     n_t, n_z, n_c = arr.shape[:3]
     for t in range(n_t):
         def _load(c: int, t=t) -> np.ndarray:
@@ -190,7 +193,7 @@ def iter_tiff_fields(file_path: Path) -> Iterator[ND2Field]:
 
         yield ND2Field(
             file_path=file_path, time_index=t, position_index=None, extra_indices={},
-            channel_names=names, num_z=n_z, pixel_size_um=pixel,
+            channel_names=names, channel_info=info, num_z=n_z, pixel_size_um=pixel,
             source_dtype=dtype if dtype.startswith("uint") else "float32",
             multi_time=n_t > 1, multi_position=False, num_times=n_t, num_positions=1, _loader=_load,
         )

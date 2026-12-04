@@ -76,6 +76,7 @@ COMPOSITE = "Composite"
 CHIPS_VIEW = "Chips"
 DIRECTIONALITY_VIEW = "Directionality"
 THICKNESS_VIEW = "Thickness"
+GENERAL_VIEW = "Nuclei & area"
 #: views whose PNG is not at full image resolution (areas cannot be drawn / shown on them)
 REDUCED_VIEWS = (CHIPS_VIEW, DIRECTIONALITY_VIEW)
 IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff")
@@ -166,11 +167,12 @@ class SimpleWindow(QMainWindow):
         self._session_files: set[str] = set()
         self._current_rows: list[dict] = []
         try:
-            self.analysis = AnalysisSettings.from_dict(json.loads(settings.get("analysis") or "{}"))
+            # New users: measuring is on (it only takes seconds per image).
+            self.analysis = AnalysisSettings.from_dict(json.loads(settings.get("analysis") or '{"enabled": true}'))
         except (ValueError, TypeError):
             self.analysis = AnalysisSettings()
         self._build_ui()
-        self.detail_combo.setCurrentIndex(max(0, list(DETAIL_LEVELS).index(settings.get("detail", "standard"))
+        self.detail_combo.setCurrentIndex(max(0, list(DETAIL_LEVELS).index(settings.get("detail", "maximum"))
                                               if settings.get("detail") in DETAIL_LEVELS else 0))
         fl = settings.get("fluorescence", "max")
         self.fluor_combo.setCurrentIndex(max(0, self.fluor_combo.findData(fl if fl in FLUORESCENCE_METHODS else "max")))
@@ -257,8 +259,8 @@ class SimpleWindow(QMainWindow):
         for key, text in DETAIL_LEVELS.items():
             self.detail_combo.addItem(text, key)
         self.detail_combo.setToolTip(
-            "Standard: best for most images.\n"
-            "Maximum detail: follows very fine structures more closely; can show a little more noise."
+            "Maximum detail (recommended): follows fine structures such as thin myotubes closely.\n"
+            "Standard: a little faster, slightly smoother."
         )
         detail_row.addWidget(self.detail_combo, stretch=1)
         v.addLayout(detail_row)
@@ -277,11 +279,13 @@ class SimpleWindow(QMainWindow):
         v.addLayout(fluor_row)
 
         v.addSpacing(4)
-        self.measure_check = QCheckBox("Also measure orientation (\u03b5) and myotube thickness")
+        self.measure_check = QCheckBox("Also measure: nuclei, stained area, orientation (\u03b5), thickness")
         self.measure_check.setChecked(self.analysis.enabled)
         self.measure_check.setToolTip(
-            "After focusing: split chips, run Directionality on the myosin channel, fit \u03b5, and measure "
-            "myotube thickness. Results: Measurements.xlsx in the results folder."
+            "After focusing: split chips; count nuclei and measure the stained (myosin) area and fusion index;\n"
+            "run Directionality on the myosin channel, fit \u03b5, and measure myotube thickness.\n"
+            "Channels are recognised from the file (nuclear stain, fluorescence, brightfield). "
+            "Results: Measurements.xlsx in the results folder."
         )
         self.measure_check.toggled.connect(self._analysis_changed)
         v.addWidget(self.measure_check)
@@ -743,7 +747,8 @@ class SimpleWindow(QMainWindow):
         self._set_channels(([COMPOSITE] if row.get("composite_png") else []) + channels
                            + ([CHIPS_VIEW] if row.get("chips_overlay_png") else [])
                            + ([DIRECTIONALITY_VIEW] if row.get("directionality_png") else [])
-                           + ([THICKNESS_VIEW] if row.get("thickness_png") else []))
+                           + ([THICKNESS_VIEW] if row.get("thickness_png") else [])
+                           + ([GENERAL_VIEW] if row.get("general_png") else []))
         self._show_image(reset=True)
         self._update_area_tools()
 
@@ -780,6 +785,10 @@ class SimpleWindow(QMainWindow):
             png = row.get("thickness_png")
             return (Path(png) if png else None), ("Thickness: green = myotube outline, magenta = measured "
                                                   "centre lines")
+        if name == GENERAL_VIEW:
+            png = row.get("general_png")
+            return (Path(png) if png else None), ("Nuclei and stained area: yellow = positive area, "
+                                                  "magenta dots = nuclei inside it, white = nuclei outside")
         if name == COMPOSITE:
             path = row.get("best_plane_composite_png") if before else row.get("composite_png")
         else:

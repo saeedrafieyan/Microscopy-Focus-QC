@@ -91,11 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     focus.add_argument("--input", type=Path, required=True, help="ND2/TIFF file or a folder of them.")
     focus.add_argument("--output", type=Path, required=True, help="Output folder.")
-    focus.add_argument("--detail", choices=["standard", "maximum"], default="standard")
+    focus.add_argument("--detail", choices=["maximum", "standard"], default="maximum",
+                       help="maximum (default) follows fine structures; standard is a little faster.")
     focus.add_argument("--device", choices=["auto", "cuda", "cpu", "numpy"], default="auto")
     focus.add_argument("--log-level", default="INFO")
     focus.add_argument("--measure", action="store_true",
-                       help="Also split chips and measure orientation (epsilon) and myotube thickness.")
+                       help="Also split chips and measure nuclei, stained area, orientation (epsilon) and thickness.")
     focus.add_argument("--chips", type=int, default=None, help="Chips per image (default: detect).")
     focus.add_argument("--no-split", action="store_true", help="Do not split images into chips.")
     focus.add_argument("--channel", default="auto", help="Channel to measure (default: myosin/FITC).")
@@ -107,6 +108,8 @@ def build_parser() -> argparse.ArgumentParser:
     focus.add_argument("--no-thickness-brightfield", action="store_true",
                        help="Skip thickness on images that have only brightfield.")
     focus.add_argument("--no-orientation", action="store_true")
+    focus.add_argument("--no-nuclei", action="store_true",
+                       help="Skip nuclei count, stained area and fusion index.")
     focus.add_argument("--include-nikon-focused", action="store_true",
                        help="Also use Nikon 'Focused EDF' files (as-is) instead of skipping them.")
     focus.add_argument("--fluorescence", choices=["max", "edf"], default="max",
@@ -203,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         analysis = AnalysisSettings(
             enabled=args.measure, split_chips=not args.no_split, expected_chips=args.chips,
             orientation=not args.no_orientation, thickness=not args.no_thickness,
-            thickness_brightfield=not args.no_thickness_brightfield,
+            thickness_brightfield=not args.no_thickness_brightfield, general=not args.no_nuclei,
             orientation_area=args.epsilon_area,
             analysis_channel=args.channel,
             preprocess=PreprocessSettings(

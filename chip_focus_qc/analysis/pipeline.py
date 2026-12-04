@@ -26,6 +26,7 @@ from chip_focus_qc.analysis.chips import (
 from chip_focus_qc.analysis.directionality import directionality
 from chip_focus_qc.analysis.epsilon import codf_kernel, fit_epsilon
 from chip_focus_qc.analysis.preprocess import PreprocessSettings, preprocess
+from chip_focus_qc.analysis.general import general_overlay, measure_general
 from chip_focus_qc.analysis.thickness import measure_thickness, thickness_overlay
 
 LOGGER = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class AnalysisSettings:
     orientation_area: str = "channel"
     thickness: bool = True
     thickness_brightfield: bool = True  # also on brightfield-only images (method made for fluorescence)
+    general: bool = True  # nuclei count / density, positive area, fusion index
     analysis_channel: str = "auto"  # "auto" = myosin/FITC channel
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
 
@@ -60,24 +62,38 @@ class AnalysisSettings:
         return cls(preprocess=pre, **known)
 
 
-def pick_analysis_channel(names: list[str], requested: str = "auto") -> str | None:
-    """The channel to measure: the requested one, else the myosin/FITC channel."""
+def pick_analysis_channel(names: list[str], requested: str = "auto", infos: dict | None = None) -> str | None:
+    """The channel to measure: the requested one; else the only fluorescence channel that is not a
+    nuclear stain (decided from the file's metadata, see ``chip_focus_qc.channels``); with several,
+    the one whose name says myosin/FITC, else the first; then a nuclear stain; else brightfield."""
 
-    from chip_focus_qc.focus_images import is_transmitted
+    from chip_focus_qc.channels import info_for
 
     if requested and requested != "auto":
         for n in names:
             if n.lower() == requested.lower():
                 return n
-    for n in names:
+    fluor = [n for n in names if not info_for(n, infos).transmitted]
+    cyto = [n for n in fluor if not info_for(n, infos).nuclear]
+    if len(cyto) == 1:
+        return cyto[0]
+    for n in cyto:
         if any(k in n.lower() for k in MYOSIN_KEYS):
             return n
-    fluor = [n for n in names if not is_transmitted(n)]
-    if len(fluor) == 1:
-        return fluor[0]
-    if len(names) == 1:
-        return names[0]
-    return None
+    if cyto:
+        return cyto[0]
+    if fluor:
+        return fluor[0]  # only a nuclear stain: orientation of the nuclei
+    return names[0] if names else None
+
+
+def nuclear_channel(names: list[str], infos: dict | None = None) -> str | None:
+    """The nuclear stain (DAPI / Hoechst), from the file's metadata; None if there is none."""
+
+    from chip_focus_qc.channels import info_for
+
+    nuc = [n for n in names if not info_for(n, infos).transmitted and info_for(n, infos).nuclear]
+    return nuc[0] if nuc else None
 
 
 def _plot_directionality(theta, hist, fit, eps_fit, path: Path, title: str) -> None:
@@ -156,6 +172,7 @@ def analyze_image(
     settings: AnalysisSettings,
     areas: list | None = None,
     progress=None,
+    infos: dict | None = None,
 ) -> dict:
     """Run chip splitting + measurements. Returns rows for the tables and a short
     human-readable text for the summary. ``areas``: hand-drawn orientation areas
@@ -169,11 +186,11 @@ def analyze_image(
     details = out_dir / DETAILS_DIR
     chips_dir = out_dir / CHIPS_DIR
     h, w = channels[0][1].shape
-    chips = (detect_chips(channels, pixel_size_um, settings.expected_chips)
+    chips = (detect_chips(channels, pixel_size_um, settings.expected_chips, infos)
              if settings.split_chips else [Chip(1, 0, h, 0, w)])
-    ranges = {n: _display_range(img, is_transmitted(n)) for n, img in channels}
+    ranges = {n: _display_range(img, is_transmitted(n, infos)) for n, img in channels}
 
-    target = pick_analysis_channel([n for n, _ in channels], settings.analysis_channel)
+    target = pick_analysis_channel([n for n, _ in channels], settings.analysis_channel, infos)
     eps_rows, thick_rows, thick_all, hist_rows = [], [], [], []
     chip_files: dict[str, dict[str, str]] = {}
     texts = []
@@ -182,6 +199,11 @@ def analyze_image(
     used_areas: list[tuple[int, int, int, int]] = []
     curves = []
     thick_canvas = None
+    gen_rows: list[dict] = []
+    gen_canvas = None
+    nuc_name = nuclear_channel([n for n, _ in channels], infos) if settings.general else None
+    sig_name = (target if settings.general and target and target != nuc_name and not is_transmitted(target, infos)
+                else None)
 
     for k, chip in enumerate(chips):
         if progress is not None:
@@ -196,16 +218,32 @@ def analyze_image(
                 _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"))
                 files[name] = str(tif)
             comp = chips_dir / f"{tag}_composite.tif"
-            if save_composite_tiff(crops, comp, source_dtype, pixel_size_um):
+            if save_composite_tiff(crops, comp, source_dtype, pixel_size_um, infos):
                 files["Composite"] = str(comp)
         chip_files[str(chip.index)] = files
         common = {"File": file_name, "Field": field_label, "Chip": chip.index, "Channel": target or "",
                   "chip_box_xyxy": f"{chip.x0},{chip.y0},{chip.x1},{chip.y1}"}
+        gen_text = ""
+        if nuc_name or sig_name:
+            try:
+                cd = dict(crops)
+                g = measure_general((nuc_name, cd[nuc_name]) if nuc_name else None,
+                                    (sig_name, cd[sig_name]) if sig_name else None, pixel_size_um)
+                if g is not None:
+                    gen_rows.append({**{k: common[k] for k in ("File", "Field", "Chip")}, **g.row(),
+                                     "chip_box_xyxy": common["chip_box_xyxy"]})
+                    gen_text = g.text()
+                    if gen_canvas is None:
+                        gen_canvas = make_composite([(n, im, ranges[n]) for n, im in channels], infos) * 0.85
+                    general_overlay(gen_canvas, g, chip.x0, chip.y0)
+            except Exception as exc:
+                LOGGER.warning("Nuclei / area measurement failed for %s chip %s: %s", file_name, chip.index, exc)
+                gen_text = "nuclei / area failed"
         if target is None:
-            texts.append(f"Chip {chip.index}: no myosin channel found")
+            texts.append(f"Chip {chip.index}: " + (gen_text or "no myosin channel found"))
             continue
         img = chip.crop(dict(channels)[target])
-        parts: list[str] = []
+        parts: list[str] = [gen_text] if gen_text else []
 
         if settings.orientation:
             try:
@@ -213,8 +251,8 @@ def analyze_image(
                 if settings.orientation_area == "channel":
                     try:
                         bf_mask = (brightfield_chip_mask(channels[0][1], pixel_size_um, chip)
-                                   if _all_transmitted(channels) else None)
-                        auto = central_channel_box(crops, pixel_size_um, object_mask=bf_mask)
+                                   if _all_transmitted(channels, infos) else None)
+                        auto = central_channel_box(crops, pixel_size_um, object_mask=bf_mask, infos=infos)
                     except Exception as exc:  # fall back to the whole chip
                         LOGGER.warning("Central channel not found for %s chip %s: %s", file_name, chip.index, exc)
                 (ax0, ay0, ax1, ay1), source = _area_for_chip(chip, areas, auto)
@@ -258,7 +296,7 @@ def analyze_image(
                                  "Note": f"failed: {exc}"})
                 parts.append("\u03b5 failed")
 
-        skip_bf = (settings.thickness and not settings.thickness_brightfield and is_transmitted(target))
+        skip_bf = (settings.thickness and not settings.thickness_brightfield and is_transmitted(target, infos))
         if skip_bf:
             parts.append("thickness skipped (brightfield)")
         if settings.thickness and not skip_bf:
@@ -306,13 +344,17 @@ def analyze_image(
 
     overlay_png = ""
     if settings.split_chips or used_areas:
-        base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels])
+        base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels], infos)
         overlay_png = str(details / f"{base}_chips.png")
         _save_png(chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas) / 255.0, Path(overlay_png))
     directionality_png = ""
     if curves:
         directionality_png = str(details / f"{base}_directionality.png")
         _plot_all(curves, Path(directionality_png), f"{file_name}  ({target})")
+    general_png = ""
+    if gen_canvas is not None:
+        general_png = str(details / f"{base}_nuclei_area.png")
+        _save_png(gen_canvas, Path(general_png))
     thickness_png = ""
     if thick_canvas is not None:
         thickness_png = str(details / f"{base}_thickness.png")
@@ -328,6 +370,8 @@ def analyze_image(
         "overlay_png": overlay_png,
         "directionality_png": directionality_png,
         "thickness_png": thickness_png,
+        "general_rows": gen_rows,
+        "general_png": general_png,
         "areas": used_areas,
         "analysis_channel": target or "",
         "text": " | ".join(t for t in texts if t),
