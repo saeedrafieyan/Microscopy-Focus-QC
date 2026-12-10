@@ -55,7 +55,7 @@ def draw_scale_bar(image, pixel_size_um: float | None):
     """Draw a white bar with its length on a PIL image (in place), bottom-right.
 
     A thin dark outline keeps it readable on bright brightfield backgrounds.
-    Returns the bar length in µm, or None when no bar was drawn."""
+    Returns the box (x0, y0, x1, y1) covering bar and label, or None when no bar was drawn."""
 
     from PIL import ImageDraw
 
@@ -91,10 +91,13 @@ def draw_scale_bar(image, pixel_size_um: float | None):
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font, stroke_width=stroke)
     tx = (x0 + x1) / 2 - (right - left) / 2 - left
     ty = y0 - outline - 3 - (bottom - top) - top
+    box = [x0 - outline - 1, y0 - outline - 1, x1 + outline + 2, y1 + outline + 2]
     if ty < 0:
-        return length_um
+        return box
     draw.text((tx, ty), text, font=font, fill=white, stroke_width=stroke, stroke_fill=black)
-    return length_um
+    tb = draw.textbbox((tx, ty), text, font=font, stroke_width=stroke)
+    return [int(min(box[0], tb[0]) - 1), int(min(box[1], tb[1]) - 1), int(max(box[2], tb[2]) + 1),
+            int(max(box[3], tb[3]) + 1)]
 
 
 def with_scale_bar(array8: np.ndarray, pixel_size_um: float | None) -> np.ndarray:

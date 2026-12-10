@@ -14,11 +14,16 @@ from chip_focus_qc.gui.qt_compat import (
     QGraphicsView,
     QGroupBox,
     QLabel,
+    QLayout,
+    QPoint,
     QPushButton,
+    QRect,
+    QSize,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QWidgetItem,
     QPen,
     QPixmap,
     QRectF,
@@ -27,6 +32,76 @@ from chip_focus_qc.gui.qt_compat import (
 
 from chip_focus_qc.config import FocusQCConfig
 from chip_focus_qc.labels import REVIEW_LABELS
+
+
+class FlowLayout(QLayout):
+    """Lays widgets out in rows that wrap onto the next line when the window is narrow
+    (so buttons never squeeze into each other on small laptop screens)."""
+
+    def __init__(self, parent=None, spacing: int = 6) -> None:
+        super().__init__(parent)
+        self._items: list = []
+        self._spacing = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item) -> None:  # noqa: N802 (Qt API)
+        self._items.append(item)
+
+    def insertWidget(self, index: int, widget) -> None:  # noqa: N802
+        self.addChildWidget(widget)
+        self._items.insert(max(0, min(index, len(self._items))), QWidgetItem(widget))
+        self.invalidate()
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):  # noqa: N802
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int):  # noqa: N802
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self):  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self):  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect, apply: bool) -> int:
+        m = self.contentsMargins()
+        x0, y0 = rect.x() + m.left(), rect.y() + m.top()
+        right = rect.right() - m.right()
+        x, y, line_h = x0, y0, 0
+        for item in self._items:
+            w = item.widget()
+            if w is not None and w.isHidden():
+                continue
+            hint = item.sizeHint()
+            if x > x0 and x + hint.width() > right:
+                x, y = x0, y + line_h + self._spacing
+                line_h = 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._spacing
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
 
 
 class ImageView(QGraphicsView):
@@ -49,7 +124,20 @@ class ImageView(QGraphicsView):
         self._drag_start = None
         self._rubber = None
         self._box_items: list = []
+        self._rotation = 0.0
         self.on_rect_drawn = None
+
+    def set_rotation(self, degrees: float) -> None:
+        """Show the image turned clockwise by ``degrees`` about its centre (the image keeps its
+        size, as the measurements do), so drawn areas are in the turned image's pixels."""
+
+        self._rotation = float(degrees or 0.0)
+        self._apply_rotation()
+
+    def _apply_rotation(self) -> None:
+        item = self._pixmap_item
+        item.setTransformOriginPoint(item.boundingRect().center())
+        item.setRotation(self._rotation)
 
     def load_image(self, path: Path, keep_view: bool = False) -> None:
         """Show an image. ``keep_view`` keeps zoom/position when the new image has the
@@ -63,6 +151,7 @@ class ImageView(QGraphicsView):
         )
         self._pixmap_item.setPixmap(pixmap)
         self._scene.setSceneRect(self._pixmap_item.boundingRect())
+        self._apply_rotation()
         if not same_size:
             self.reset_view()
 
@@ -77,6 +166,7 @@ class ImageView(QGraphicsView):
         self._pixmap_item = QGraphicsPixmapItem()
         self._scene.addItem(self._pixmap_item)
         self._scene.addText(message)
+        self._rotation = 0.0
 
     # -- boxes / drawing
     def set_boxes(self, boxes: list, color: str = "#00e6ff") -> None:

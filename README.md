@@ -34,9 +34,11 @@ python -m chip_focus_qc.gui
 
 **2. Choose your images folder** — click **Change…** next to *Images folder* and
 pick the folder with your `.nd2` files. The program remembers it next time.
+On small (laptop) screens the window opens smaller; long folder paths are cut off (the full
+path is in the results folder button) and the option panel on the left scrolls.
 
 **3. Tick the files** you want (or none, to be offered *all* files), keep
-*Detail* on **Standard (recommended)** and *Fluorescence* on **Brightest plane per pixel
+*Detail* on **Maximum detail (recommended)** and *Fluorescence* on **Brightest plane per pixel
 (max projection)**, and press **Make focused images**.
 Each result appears as soon as its file is finished (usually a few seconds).
 
@@ -78,16 +80,18 @@ inside smooth, bright myotubes. The old method is still available under *Fluores
 **Measuring nuclei, stained area, myotube orientation (ε) and thickness**
 
 The program reads `.nd2` and `.tif`/`.tiff` files (single images, multi-channel and
-multi-page stacks, z-stacks). **What each channel is comes from the file itself**, not
+multi-page stacks, z-stacks), and pictures (`.png`, `.jpg`) — for example focused images
+made earlier, to measure them again without refocusing. **What each channel is comes from the file itself**, not
 from its name: whether it is fluorescence or brightfield, its colour (as set on the
 microscope, e.g. a TRITC channel shown in green), and whether it is a nuclear stain
 (DAPI/Hoechst, from its excitation/emission wavelengths). ND2 files always carry this;
 for TIFFs it is read from OME or ImageJ metadata, and only when a file has none are
 channel names used (DAPI, FITC, TRITC/TRTC, Cy5, …). To measure:
 
-1. Tick **Also measure: nuclei, stained area, orientation (ε), thickness** (on by default).
-2. Set **Chips per image** (e.g. **3** if every image shows three chips). *Automatic*
-   finds the separate tissue regions itself.
+1. Tick **Also measure (nuclei, area, ε, thickness)** (on by default).
+2. **Only for chips:** tick **The images show chips (split them)** and set **Chips per image**
+   (e.g. **3** if every image shows three chips; *Automatic* finds the separate tissue
+   regions itself). Without the tick (the default) the whole image is measured.
 3. Press **Make focused images**. Click a file, then:
    - **Chips** shows how the image was split (numbered left to right, as in the tables) and,
      in cyan, the area where ε was measured;
@@ -95,11 +99,17 @@ channel names used (DAPI, FITC, TRITC/TRTC, Cy5, …). To measure:
    - **Thickness** shows which myotubes were measured;
    - **Nuclei & area** shows the nuclei found (magenta inside the stained area, white
      outside) and the stained (myosin-positive) area outlined in yellow.
-4. **Area for ε.** By default ε is measured in the **central channel** of each chip (the
-   narrow part between the two wells), found automatically; if a chip has no clear
-   narrowing, the whole chip is used. To choose the area yourself, press **▭ Draw area**,
+4. **Area for ε.** Without chips, ε is measured on the whole image. With chips, it is by
+   default measured in the **central channel** of each chip (the narrow part between the
+   two wells), found automatically; if a chip has no clear narrowing, the whole chip is used. To choose the area yourself, press **▭ Draw area**,
    drag a rectangle (one per chip) and press **↻ Measure again** (the focused images are
    reused, so this takes seconds). **Clear drawn areas** goes back to automatic.
+   **Rotate** (next to it) turns an image by a few degrees (+ = clockwise, as in Fiji's
+   *Image › Transform › Rotate*); the picture turns as you change the value, and
+   **↻ Measure again** measures the turned image. The angle is kept for that image and
+   written to the Epsilon sheet. The focused image files themselves are not changed. When
+   the whole image is measured, ε uses the largest rectangle inside the turned picture, so
+   the empty corners do not count.
 5. **📊 Results of this session** (top right) lists nuclei, stained area, fusion index, ε and thickness of every chip measured
    since the program was started, with its charts. **Open in new window** (or double-click
    a row) keeps a chart open, so several images can be compared side by side.
@@ -109,7 +119,11 @@ Thickness is designed for fluorescence (myosin) images. In **Settings…**, unti
 
 **Settings…** lets you switch the steps before Directionality on or off and change
 their parameters: Bandpass (40 / 3 px), Equalize histogram, then 8-bit and Directionality
-(always on). It also sets which channel is measured (automatic = myosin/FITC). The steps
+(always on). It also sets which channel is measured (automatic = myosin/FITC) and the
+**pixel size of pictures** that do not record one (plain PNG/JPEG). Pictures saved by
+this program carry their pixel size and channel name (and their scale bar is removed
+before measuring); a picture with a TIFF of the same name next to it takes the TIFF's
+pixel size. Colour pictures are split into red, green and blue (blue = nuclei). The steps
 and parameters used are recorded for every image.
 
 Results, also in `Focused images/`, are collected in **`Measurements.xlsx`** (all images
@@ -140,7 +154,9 @@ python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 ```
 
 Maximum detail is the default (`--detail standard` is a little faster); `--device cpu` avoids the graphics card.
-Add `--measure --chips 3` to also split chips and measure nuclei, stained area, ε and thickness
+Add `--measure` to also measure nuclei, stained area, ε and thickness (`--split-chips` or
+`--chips 3` to split chips; `--include-pictures` to also take PNG/JPEG files from the folder,
+`--pixel-size 0.65` for pictures without one)
 (`--no-nuclei`, `--no-bandpass`, `--no-equalize`, `--no-thickness`, `--no-thickness-brightfield`, `--channel FITC`,
 `--epsilon-area whole` adjust it). `--fluorescence edf` uses the sharpest-plane method for
 fluorescence too.

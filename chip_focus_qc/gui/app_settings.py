@@ -10,8 +10,9 @@ import json
 from pathlib import Path
 
 SETTINGS_PATH = Path.home() / ".microscopy_focus_qc.json"
-#: Bumped when a default changes, so old saved values are updated once (2: "maximum" detail).
-SETTINGS_VERSION = "2"
+#: Bumped when a default changes, so old saved values are updated once
+#: (2: "maximum" detail; 3: chips are no longer split unless "These are chips" is ticked).
+SETTINGS_VERSION = "3"
 DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "maximum", "analysis": "",
             "fluorescence": "max", "settings_version": SETTINGS_VERSION}
 
@@ -20,9 +21,19 @@ def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
         out = {**DEFAULTS, **{k: data.get(k, v) for k, v in DEFAULTS.items()}}
-        if str(data.get("settings_version", "")) != SETTINGS_VERSION:
-            # Before version 2 "standard" was saved for everyone (it was the default).
-            out["detail"] = DEFAULTS["detail"]
+        version = str(data.get("settings_version", ""))
+        if version != SETTINGS_VERSION:
+            if version not in ("2",):
+                # Before version 2 "standard" was saved for everyone (it was the default).
+                out["detail"] = DEFAULTS["detail"]
+            # Before version 3 chip splitting was on for everyone (it was the default).
+            try:
+                analysis = json.loads(out.get("analysis") or "{}")
+                if isinstance(analysis, dict) and analysis:
+                    analysis["split_chips"] = False
+                    out["analysis"] = json.dumps(analysis)
+            except ValueError:
+                pass
             out["settings_version"] = SETTINGS_VERSION
         return out
     except Exception:

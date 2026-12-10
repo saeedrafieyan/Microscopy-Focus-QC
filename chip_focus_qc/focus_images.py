@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from chip_focus_qc import __version__
-from chip_focus_qc.channels import infos_from_json, infos_to_json
+from chip_focus_qc.channels import info_for, infos_from_json, infos_to_json
 from chip_focus_qc.core.depth_edf import EDFResult, depth_map_edf, max_projection, select_backend
 from chip_focus_qc.nd2_io import ND2Field, is_already_focused, iter_nd2_fields  # noqa: F401
 
@@ -161,18 +161,30 @@ def _safe(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._+-]+", "_", text).strip("_") or "image"
 
 
-def _save_png(unit_or_rgb: np.ndarray, path: Path, pixel_size_um: float | None = None) -> None:
-    """Save a 0..1 picture. With ``pixel_size_um`` a scale bar is drawn (PNG only; TIFFs stay data)."""
+def _save_png(unit_or_rgb: np.ndarray, path: Path, pixel_size_um: float | None = None,
+              channel: tuple[str, object] | None = None) -> None:
+    """Save a 0..1 picture. With ``pixel_size_um`` a scale bar is drawn (PNG only; TIFFs stay data).
+    The pixel size, the bar's position and (``channel`` = (name, ChannelInfo)) the channel are stored
+    in the PNG, so the picture can be measured again later (see picture_io)."""
 
-    from PIL import Image
+    from PIL import Image, PngImagePlugin
 
+    from chip_focus_qc.picture_io import KEY_CHANNEL, KEY_PIXEL, KEY_SCALE_BAR
     from chip_focus_qc.scale_bar import draw_scale_bar
 
     path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.fromarray((np.clip(unit_or_rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
-    draw_scale_bar(img, pixel_size_um)
+    box = draw_scale_bar(img, pixel_size_um)
+    meta = PngImagePlugin.PngInfo()
+    if pixel_size_um:
+        meta.add_text(KEY_PIXEL, repr(float(pixel_size_um)))
+    if box:
+        meta.add_text(KEY_SCALE_BAR, json.dumps([int(v) for v in box]))
+    if channel is not None:
+        name, info = channel
+        meta.add_text(KEY_CHANNEL, json.dumps({"name": name, "info": info.as_dict() if info else None}))
     # compress_level=1: ~5x faster than the default with slightly larger files.
-    img.save(path, compress_level=1)
+    img.save(path, compress_level=1, pnginfo=meta)
 
 
 def _save_tiff(image: np.ndarray, path: Path, source_dtype: str, pixel_size_um: float | None) -> None:
@@ -311,7 +323,8 @@ def output_dir_for(output_root: Path) -> Path:
 
 
 def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None,
-                  fluorescence: str = "max", areas: dict | None = None, progress=None) -> dict:
+                  fluorescence: str = "max", areas: dict | None = None, rotation: float = 0.0,
+                  progress=None) -> dict:
     """``progress(fraction, text)`` reports progress within this field (0..1)."""
 
     started = time.perf_counter()
@@ -359,12 +372,13 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         tif = out_dir / f"{tag}.tif"
         png = out_dir / f"{tag}.png"
         jobs.append((_save_tiff, final, tif, field.source_dtype, field.pixel_size_um))
-        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path, px), final, rng, png))
+        ch = (name, info_for(name, infos))
+        jobs.append((lambda img, rng_, path, ch=ch: _save_png(_to_unit(img, *rng_), path, px, ch), final, rng, png))
         channel_tifs[name], channel_pngs[name] = str(tif), str(png)
         # Same display range for the best plane so before/after is a fair comparison.
         best_png = details / f"{tag}_best_plane.png"
-        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path, px), r.best_plane, rng,
-                     best_png))
+        jobs.append((lambda img, rng_, path, ch=ch: _save_png(_to_unit(img, *rng_), path, px, ch), r.best_plane,
+                     rng, best_png))
         best_pngs[name] = str(best_png)
         if num_z > 1:
             dp = details / f"{tag}_depth.png"
@@ -410,7 +424,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             file_name=field.file_path.name, base=base, field_label=field_text,
             channels=[(name, final) for name, _, _, final, _ in per_channel],
             pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
-            out_dir=out_dir, settings=analysis, areas=areas, infos=infos,
+            out_dir=out_dir, settings=analysis, areas=areas, infos=infos, rotation=rotation,
             progress=lambda f, t: _report(focus_share + 0.03 + (0.97 - focus_share) * f, t),
         )
         extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
@@ -465,10 +479,13 @@ def _run_jobs(jobs: list[tuple]) -> None:
 
 
 def iter_fields(path: Path):
-    """Fields of an ND2 or TIFF file."""
+    """Fields of an ND2, TIFF or picture (PNG / JPEG) file."""
 
+    from chip_focus_qc.picture_io import is_picture, iter_picture_fields
     from chip_focus_qc.tiff_io import is_tiff, iter_tiff_fields
 
+    if is_picture(path):
+        return iter_picture_fields(Path(path))
     return iter_tiff_fields(Path(path)) if is_tiff(path) else iter_nd2_fields(Path(path))
 
 
@@ -479,15 +496,21 @@ def process_file(path: Path, out_dir: Path, *, detail: str = DEFAULT_DETAIL, ops
 
     ops = ops or select_backend("auto")
     out_dir.mkdir(parents=True, exist_ok=True)
-    areas = load_areas(out_dir.parent) if analysis is not None and analysis.enabled else {}
+    measuring = analysis is not None and analysis.enabled
+    areas = load_areas(out_dir.parent) if measuring else {}
+    rotations = load_rotations(out_dir.parent) if measuring else {}
     rows = []
+    default_px = float(getattr(analysis, "pixel_size_um", 0) or 0) if analysis is not None else 0.0
     for f in iter_fields(Path(path)):
+        if not f.pixel_size_um and default_px > 0:
+            f.pixel_size_um = default_px  # pictures without a recorded pixel size
         prefix = f"{f.base_name}" if (f.multi_position or f.multi_time) else ""
         cb = None
         if progress is not None:
             cb = (lambda fr, text, prefix=prefix: progress(fr, f"{prefix}: {text}" if prefix else text))
         rows.append(process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis,
-                                  fluorescence=fluorescence, areas=areas.get(_safe(f.base_name)), progress=cb))
+                                  fluorescence=fluorescence, areas=areas.get(_safe(f.base_name)),
+                                  rotation=rotations.get(_safe(f.base_name), 0.0), progress=cb))
     return rows
 
 
@@ -525,6 +548,37 @@ def save_area(output_root: Path, base: str, boxes: list[list[int]] | None) -> No
     path.write_text(json.dumps(data, indent=1), encoding="utf-8")
 
 
+ROTATIONS_NAME = "rotations.json"
+
+
+def _rotations_path(output_root: Path) -> Path:
+    return output_dir_for(output_root) / DETAILS_DIR / ROTATIONS_NAME
+
+
+def load_rotations(output_root: Path) -> dict:
+    """Rotation chosen by the user per image: {image base name: degrees, clockwise}."""
+
+    path = _rotations_path(output_root)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_rotation(output_root: Path, base: str, degrees: float) -> None:
+    """Set (0 removes) the rotation of one image, in degrees clockwise."""
+
+    data = load_rotations(output_root)
+    if abs(float(degrees)) > 1e-6:
+        data[base] = round(float(degrees), 2)
+    else:
+        data.pop(base, None)
+    path = _rotations_path(output_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+
+
 def image_base(row: dict) -> str:
     """The safe base name of a summary row's image (used for output names and areas)."""
 
@@ -558,6 +612,8 @@ def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
 
     out_dir = output_dir_for(output_root)
     areas = load_areas(output_root)
+    rotations = load_rotations(output_root)
+    default_px = float(getattr(analysis, "pixel_size_um", 0) or 0)
     tables: dict[str, list[dict]] = {EPSILON_TABLE: [], THICKNESS_TABLE: [], THICKNESS_ALL_TABLE: [],
                                      HISTOGRAM_TABLE: [], GENERAL_TABLE: []}
     updated = []
@@ -575,8 +631,9 @@ def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
         base = image_base(row)
         res = analyze_image(
             file_name=str(row.get("File")), base=base, field_label=str(row.get("Field", "-")),
-            channels=channels, pixel_size_um=pixel, source_dtype=dtype, out_dir=out_dir,
-            settings=analysis, areas=areas.get(base), infos=infos_from_json(_json_dict(row.get("channel_info"))),
+            channels=channels, pixel_size_um=pixel or (default_px if default_px > 0 else None), source_dtype=dtype,
+            out_dir=out_dir, settings=analysis, areas=areas.get(base),
+            infos=infos_from_json(_json_dict(row.get("channel_info"))), rotation=rotations.get(base, 0.0),
         )
         new = dict(row)
         new.update({"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],

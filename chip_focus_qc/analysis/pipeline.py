@@ -40,7 +40,7 @@ MYOSIN_KEYS = ("myosin", "fitc", "gfp", "488", "green", "mhc")
 @dataclass(slots=True)
 class AnalysisSettings:
     enabled: bool = False
-    split_chips: bool = True
+    split_chips: bool = False  # tick "these are chips" to split images into chips
     expected_chips: int | None = None  # None = detect automatically
     orientation: bool = True
     orientation_area: str = "channel"
@@ -48,6 +48,7 @@ class AnalysisSettings:
     thickness_brightfield: bool = True  # also on brightfield-only images (method made for fluorescence)
     general: bool = True  # nuclei count / density, positive area, fusion index
     analysis_channel: str = "auto"  # "auto" = myosin/FITC channel
+    pixel_size_um: float = 0.0  # used only for pictures that do not record one (0 = unknown)
     preprocess: PreprocessSettings = field(default_factory=PreprocessSettings)
 
     def as_dict(self) -> dict:
@@ -144,7 +145,45 @@ def _plot_all(curves: list[tuple[str, np.ndarray, np.ndarray, object]], path: Pa
     fig.savefig(path)
 
 
-def _area_for_chip(chip: Chip, areas: list | None, auto: tuple[int, int, int, int] | None):
+def rotate_image(image: np.ndarray, degrees: float) -> np.ndarray:
+    """Rotate clockwise (as seen on screen, like Fiji's Image > Transform > Rotate) about the
+    centre; the size is kept. Corners that come from outside the image get the image's lowest
+    value, so they are recognised as padding and left out of the measurements."""
+
+    from scipy import ndimage
+
+    if not degrees:
+        return image
+    img = np.asarray(image, dtype=np.float32)
+    low = float(img.min())
+    # ndimage turns counter-clockwise for positive angles (rows downwards on screen).
+    # Cubic: keeps the image as sharp as possible (linear smoothing lowers nuclei counts).
+    out = ndimage.rotate(img, -float(degrees), reshape=False, order=3, mode="constant", cval=low)
+    np.clip(out, low, float(img.max()), out=out)  # no cubic overshoot
+    # Interpolated edge pixels close to the fill value are padding too.
+    out[out < low + 1e-3 * max(float(img.max()) - low, 1e-6)] = low
+    return out
+
+
+def inner_box(h: int, w: int, degrees: float) -> tuple[int, int, int, int]:
+    """Largest centred rectangle (same shape as the image) that stays inside the picture after
+    rotating it by ``degrees`` with the size kept (x0, y0, x1, y1)."""
+
+    import math
+
+    if not degrees:
+        return 0, 0, w, h
+    a = math.radians(abs(float(degrees)) % 180.0)
+    c, s_ = abs(math.cos(a)), abs(math.sin(a))
+    # A centred w*k x h*k box rotated back must fit inside w x h.
+    k = min(1.0, w / (w * c + h * s_), h / (w * s_ + h * c))
+    bw, bh = int(w * k) - 2, int(h * k) - 2
+    x0, y0 = (w - bw) // 2, (h - bh) // 2
+    return x0, y0, x0 + max(bw, 1), y0 + max(bh, 1)
+
+
+def _area_for_chip(chip: Chip, areas: list | None, auto: tuple[int, int, int, int] | None,
+                   whole: str = "whole chip"):
     """(box in chip pixels, source) for the orientation measurement of one chip."""
 
     for b in areas or []:
@@ -157,7 +196,7 @@ def _area_for_chip(chip: Chip, areas: list | None, auto: tuple[int, int, int, in
                 return box, "drawn by hand"
     if auto is not None:
         return auto, "central channel (automatic)"
-    return (0, 0, chip.x1 - chip.x0, chip.y1 - chip.y0), "whole chip"
+    return (0, 0, chip.x1 - chip.x0, chip.y1 - chip.y0), whole
 
 
 def analyze_image(
@@ -173,6 +212,7 @@ def analyze_image(
     areas: list | None = None,
     progress=None,
     infos: dict | None = None,
+    rotation: float = 0.0,
 ) -> dict:
     """Run chip splitting + measurements. Returns rows for the tables and a short
     human-readable text for the summary. ``areas``: hand-drawn orientation areas
@@ -185,6 +225,9 @@ def analyze_image(
 
     details = out_dir / DETAILS_DIR
     chips_dir = out_dir / CHIPS_DIR
+    rotation = float(rotation or 0.0)
+    if rotation:
+        channels = [(n, rotate_image(img, rotation)) for n, img in channels]
     h, w = channels[0][1].shape
     chips = (detect_chips(channels, pixel_size_um, settings.expected_chips, infos)
              if settings.split_chips else [Chip(1, 0, h, 0, w)])
@@ -248,14 +291,23 @@ def analyze_image(
         if settings.orientation:
             try:
                 auto = None
-                if settings.orientation_area == "channel":
+                if settings.orientation_area == "channel" and settings.split_chips:
                     try:
                         bf_mask = (brightfield_chip_mask(channels[0][1], pixel_size_um, chip)
                                    if _all_transmitted(channels, infos) else None)
                         auto = central_channel_box(crops, pixel_size_um, object_mask=bf_mask, infos=infos)
                     except Exception as exc:  # fall back to the whole chip
                         LOGGER.warning("Central channel not found for %s chip %s: %s", file_name, chip.index, exc)
-                (ax0, ay0, ax1, ay1), source = _area_for_chip(chip, areas, auto)
+                (ax0, ay0, ax1, ay1), source = _area_for_chip(
+                    chip, areas, auto, "whole chip" if settings.split_chips else "whole image")
+                if rotation and source.startswith("whole"):
+                    # Keep the empty corners of the rotated picture out: their edges have a direction.
+                    ix0, iy0, ix1, iy1 = inner_box(h, w, rotation)
+                    bx0, by0 = max(ax0, ix0 - chip.x0), max(ay0, iy0 - chip.y0)
+                    bx1, by1 = min(ax1, ix1 - chip.x0), min(ay1, iy1 - chip.y0)
+                    if bx1 - bx0 >= 16 and by1 - by0 >= 16:
+                        ax0, ay0, ax1, ay1 = bx0, by0, bx1, by1
+                        source += " (inside the rotated picture)"
                 used_areas.append((chip.x0 + ax0, chip.y0 + ay0, chip.x0 + ax1, chip.y0 + ay1))
                 pre = preprocess(img[ay0:ay1, ax0:ax1], settings.preprocess)
                 d = directionality(pre)
@@ -283,6 +335,7 @@ def analyze_image(
                     "Fiji amount": round(d.amount, 4),
                     "Fiji goodness": round(d.goodness, 4),
                     "Area": source,
+                    "Rotation (deg, clockwise)": rotation,
                     "Area x0,y0,x1,y1 (px in chip)": f"{ax0},{ay0},{ax1},{ay1}",
                     "Steps used": steps,
                     "Parameters": params,
@@ -346,8 +399,10 @@ def analyze_image(
     if settings.split_chips or used_areas:
         base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels], infos)
         overlay_png = str(details / f"{base}_chips.png")
-        _save_png(chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas) / 255.0, Path(overlay_png),
-                  pixel_size_um)
+        ov_img = chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas)
+        # The overlay is shrunk for very large images: scale the bar with it.
+        ov_px = pixel_size_um * w / ov_img.shape[1] if pixel_size_um else None
+        _save_png(ov_img / 255.0, Path(overlay_png), ov_px)
     directionality_png = ""
     if curves:
         directionality_png = str(details / f"{base}_directionality.png")
@@ -375,7 +430,7 @@ def analyze_image(
         "general_png": general_png,
         "areas": used_areas,
         "analysis_channel": target or "",
-        "text": " | ".join(t for t in texts if t),
+        "text": " | ".join(t for t in texts if t) + (f" | rotated {rotation:g}°" if rotation else ""),
     }
 
 

@@ -107,7 +107,7 @@ def test_myosin_channel_is_picked():
 def test_three_chip_tiff_end_to_end(tmp_path):
     src = tmp_path / "three_chips.tif"
     three_chip_stack(src)
-    settings = AnalysisSettings(enabled=True, expected_chips=None)
+    settings = AnalysisSettings(enabled=True, split_chips=True, expected_chips=None)
     table = run_focus_images([src], tmp_path, device="numpy", analysis=settings)
     out = tmp_path / FOCUSED_DIR
     row = table.iloc[0]
@@ -139,7 +139,7 @@ def test_three_chip_tiff_end_to_end(tmp_path):
 def test_expected_chip_count_is_respected(tmp_path):
     src = tmp_path / "chips.tif"
     three_chip_stack(src)
-    settings = AnalysisSettings(enabled=True, expected_chips=1, thickness=False)
+    settings = AnalysisSettings(enabled=True, split_chips=True, expected_chips=1, thickness=False)
     run_focus_images([src], tmp_path, device="numpy", analysis=settings)
     assert len(load_table(tmp_path, "epsilon_summary.csv")) == 1
 
@@ -154,7 +154,7 @@ def test_window_lists_tiffs_and_shows_measurements(tmp_path, monkeypatch):
 
     src = tmp_path / "three_chips.tif"
     three_chip_stack(src)
-    run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True, expected_chips=3))
+    run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True, split_chips=True, expected_chips=3))
     monkeypatch.setattr(app_settings, "SETTINGS_PATH", tmp_path / "settings.json")
     app_settings.save_settings({"dataset_root": str(tmp_path), "results_root": str(tmp_path)})
 
@@ -231,7 +231,7 @@ def test_general_measurements_in_tables(tmp_path):
     src = tmp_path / "chips.tif"
     three_chip_stack(src)
     run_focus_images([src], tmp_path, device="numpy",
-                     analysis=AnalysisSettings(enabled=True, expected_chips=3, thickness=False))
+                     analysis=AnalysisSettings(enabled=True, split_chips=True, expected_chips=3, thickness=False))
     t = load_table(tmp_path, "nuclei_and_area.csv")
     assert len(t) == 3 and (t["Nuclei channel"] == "DAPI").all() and (t["Signal channel"] == "FITC").all()
     assert (t["Positive area (%)"].astype(float) > 0).all()

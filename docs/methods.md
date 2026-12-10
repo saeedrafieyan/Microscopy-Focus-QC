@@ -5,7 +5,7 @@ Draft text for the Materials and Methods section. Fill in the bracketed items.
 ## Image processing and quantification of myotube alignment and thickness
 
 Z-stacks were acquired on a Nikon [microscope, objective, z-step] and processed with
-custom Python software (Microscopy-Focus-QC v0.4.3, available [on request / at URL]).
+custom Python software (Microscopy-Focus-QC v0.4.4, available [on request / at URL]).
 Fluorescence z-stacks were combined by maximum-intensity projection. Brightfield
 all-in-focus images were generated from each z-stack by per-pixel depth selection:
 for every pixel and z-plane, a local focus measure (energy of the Laplacian of the
@@ -34,7 +34,9 @@ outside the recorded field was excluded. Because nuclei overlapping in the proje
 
 Myotube orientation was quantified on the myosin channel within the central channel of
 each chip (the narrow region between the two wells, detected automatically from the tissue
-outline [or: selected manually]) using the same
+outline [or: selected manually; or: in the whole image]) [if rotated: after rotating the
+image by X° (cubic interpolation, image size kept; the analysed area was restricted to the
+largest rectangle inside the rotated field)] using the same
 processing chain as in Fiji/ImageJ [ref], re-implemented to reproduce the ImageJ
 algorithms: FFT bandpass filter (large structures down to 40 px, small structures up to
 3 px, autoscaling with saturation), histogram equalization (Enhance Contrast, "Equalize

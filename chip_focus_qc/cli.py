@@ -89,16 +89,24 @@ def build_parser() -> argparse.ArgumentParser:
     focus = subparsers.add_parser(
         "focus", help="Make all-in-focus images (simple, recommended workflow)."
     )
-    focus.add_argument("--input", type=Path, required=True, help="ND2/TIFF file or a folder of them.")
+    focus.add_argument("--input", type=Path, required=True,
+                       help="ND2/TIFF/PNG/JPEG file or a folder of ND2/TIFF files.")
+    focus.add_argument("--include-pictures", action="store_true",
+                       help="With a folder: also use PNG/JPEG pictures (e.g. already focused images).")
+    focus.add_argument("--pixel-size", type=float, default=0.0,
+                       help="Pixel size in um for pictures that do not record one.")
     focus.add_argument("--output", type=Path, required=True, help="Output folder.")
     focus.add_argument("--detail", choices=["maximum", "standard"], default="maximum",
                        help="maximum (default) follows fine structures; standard is a little faster.")
     focus.add_argument("--device", choices=["auto", "cuda", "cpu", "numpy"], default="auto")
     focus.add_argument("--log-level", default="INFO")
     focus.add_argument("--measure", action="store_true",
-                       help="Also split chips and measure nuclei, stained area, orientation (epsilon) and thickness.")
-    focus.add_argument("--chips", type=int, default=None, help="Chips per image (default: detect).")
-    focus.add_argument("--no-split", action="store_true", help="Do not split images into chips.")
+                       help="Also measure nuclei, stained area, orientation (epsilon) and thickness.")
+    focus.add_argument("--split-chips", action="store_true",
+                       help="The images show chips: split them and measure every chip separately.")
+    focus.add_argument("--chips", type=int, default=None,
+                       help="Chips per image (implies --split-chips; default: detect).")
+    focus.add_argument("--no-split", action="store_true", help=argparse.SUPPRESS)  # old default, kept
     focus.add_argument("--channel", default="auto", help="Channel to measure (default: myosin/FITC).")
     focus.add_argument("--no-bandpass", action="store_true")
     focus.add_argument("--bandpass-large", type=float, default=40.0)
@@ -200,11 +208,13 @@ def main(argv: list[str] | None = None) -> int:
         from chip_focus_qc.analysis.preprocess import PreprocessSettings
 
         if args.input.is_dir():
-            files = sorted({f for pat in ("*.nd2", "*.tif", "*.tiff") for f in args.input.glob(pat)})
+            patterns = ("*.nd2", "*.tif", "*.tiff") + (("*.png", "*.jpg", "*.jpeg") if args.include_pictures else ())
+            files = sorted({f for pat in patterns for f in args.input.glob(pat)})
         else:
             files = [args.input]
         analysis = AnalysisSettings(
-            enabled=args.measure, split_chips=not args.no_split, expected_chips=args.chips,
+            enabled=args.measure, split_chips=(args.split_chips or args.chips is not None) and not args.no_split,
+            expected_chips=args.chips, pixel_size_um=args.pixel_size,
             orientation=not args.no_orientation, thickness=not args.no_thickness,
             thickness_brightfield=not args.no_thickness_brightfield, general=not args.no_nuclei,
             orientation_area=args.epsilon_area,

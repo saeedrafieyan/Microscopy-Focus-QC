@@ -95,7 +95,7 @@ def test_fluorescence_uses_max_projection_and_composite_tiff(tmp_path):
 def test_excel_and_charts_are_written(tmp_path):
     src = tmp_path / "three_chips.tif"
     three_chip_stack(src)
-    table = run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True))
+    table = run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True, split_chips=True))
     out = tmp_path / FOCUSED_DIR
     xlsx = out / EXCEL_NAME
     assert xlsx.exists()
@@ -143,7 +143,7 @@ def test_central_channel_is_found_in_dumbbell_chip():
 def test_hand_drawn_area_is_used_when_measuring_again(tmp_path):
     src = tmp_path / "three_chips.tif"
     three_chip_stack(src)
-    settings = AnalysisSettings(enabled=True, expected_chips=3, thickness=False)
+    settings = AnalysisSettings(enabled=True, split_chips=True, expected_chips=3, thickness=False)
     run_focus_images([src], tmp_path, device="numpy", analysis=settings)
     eps = load_table(tmp_path, "epsilon_summary.csv")
     assert set(eps["Area"]) == {"whole chip"}  # rectangles: no central channel
@@ -213,7 +213,7 @@ def test_window_shows_charts_and_session_results(tmp_path, monkeypatch):
 
     src = tmp_path / "three_chips.tif"
     three_chip_stack(src)
-    run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True, expected_chips=3))
+    run_focus_images([src], tmp_path, device="numpy", analysis=AnalysisSettings(enabled=True, split_chips=True, expected_chips=3))
     monkeypatch.setattr(app_settings, "SETTINGS_PATH", tmp_path / "settings.json")
     app_settings.save_settings({"dataset_root": str(tmp_path), "results_root": str(tmp_path)})
 

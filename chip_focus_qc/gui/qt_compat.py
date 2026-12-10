@@ -5,7 +5,7 @@ import os
 QT_BACKEND = os.environ.get("CHIP_FOCUS_QC_QT_API", "pyside6").lower()
 
 if QT_BACKEND == "pyqt6":
-    from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QThread, pyqtSignal as Signal
+    from PyQt6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, pyqtSignal as Signal
     from PyQt6.QtGui import QBrush, QColor, QFont, QPen, QPixmap
     from PyQt6.QtWidgets import (
         QAbstractItemView,
@@ -28,6 +28,7 @@ if QT_BACKEND == "pyqt6":
         QHBoxLayout,
         QHeaderView,
         QLabel,
+        QLayout,
         QLineEdit,
         QListWidget,
         QListWidgetItem,
@@ -46,10 +47,11 @@ if QT_BACKEND == "pyqt6":
         QTextEdit,
         QVBoxLayout,
         QWidget,
+        QWidgetItem,
     )
 else:
     QT_BACKEND = "PySide6"
-    from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal
+    from PySide6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, Signal
     from PySide6.QtGui import QBrush, QColor, QFont, QPen, QPixmap
     from PySide6.QtWidgets import (
         QAbstractItemView,
@@ -72,6 +74,7 @@ else:
         QHBoxLayout,
         QHeaderView,
         QLabel,
+        QLayout,
         QLineEdit,
         QListWidget,
         QListWidgetItem,
@@ -90,4 +93,5 @@ else:
         QTextEdit,
         QVBoxLayout,
         QWidget,
+        QWidgetItem,
     )

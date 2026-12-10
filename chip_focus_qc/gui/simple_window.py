@@ -26,11 +26,13 @@ from chip_focus_qc.focus_images import (
     FLUORESCENCE_METHODS,
     image_base,
     load_areas,
+    load_rotations,
     load_summary,
     output_dir_for,
     remeasure,
     run_focus_images,
     save_area,
+    save_rotation,
 )
 from chip_focus_qc.gui.app_settings import load_settings, save_settings
 from chip_focus_qc.gui.qt_compat import (
@@ -40,6 +42,7 @@ from chip_focus_qc.gui.qt_compat import (
     QColor,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFont,
     QFrame,
@@ -53,6 +56,8 @@ from chip_focus_qc.gui.qt_compat import (
     QObject,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     Qt,
     QThread,
@@ -60,7 +65,7 @@ from chip_focus_qc.gui.qt_compat import (
     QWidget,
     Signal,
 )
-from chip_focus_qc.gui.widgets import ImageView
+from chip_focus_qc.gui.widgets import FlowLayout, ImageView
 from chip_focus_qc.nd2_io import is_already_focused
 
 LOGGER = logging.getLogger(__name__)
@@ -79,7 +84,10 @@ THICKNESS_VIEW = "Thickness"
 GENERAL_VIEW = "Nuclei & area"
 #: views whose PNG is not at full image resolution (areas cannot be drawn / shown on them)
 REDUCED_VIEWS = (CHIPS_VIEW, DIRECTIONALITY_VIEW)
-IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff")
+IMAGE_PATTERNS = ("*.nd2", "*.tif", "*.tiff", "*.png", "*.jpg", "*.jpeg")
+#: views drawn from the focused images (shown turned by the image's rotation); the measurement
+#: views are made from the turned image already
+SOURCE_VIEWS_EXCLUDED = (CHIPS_VIEW, DIRECTIONALITY_VIEW, THICKNESS_VIEW, GENERAL_VIEW)
 PROGRESS_STEPS = 1000
 CHIP_CHOICES = [("Automatic", None), ("1 (no splitting)", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5), ("6", 6)]
 
@@ -155,7 +163,7 @@ class SimpleWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(WINDOW_TITLE)
-        self.resize(1500, 950)
+        self._fit_to_screen()
         settings = load_settings()
         self.dataset_root = settings.get("dataset_root", "")
         self.results_root = settings.get("results_root", "") or self.dataset_root
@@ -181,6 +189,29 @@ class SimpleWindow(QMainWindow):
 
     # ------------------------------------------------------------------ layout
 
+    def _fit_to_screen(self) -> None:
+        """Open at 1500 x 950, or smaller on small (laptop) screens."""
+
+        from chip_focus_qc.gui.qt_compat import QApplication
+
+        screen = QApplication.primaryScreen() if QApplication.instance() else None
+        if screen is None:
+            self.resize(1500, 950)
+            return
+        avail = screen.availableGeometry()
+        w, h = min(1500, int(avail.width() * 0.95)), min(950, int(avail.height() * 0.92))
+        self.resize(w, h)
+        if w < 1500 or h < 950:
+            self.move(avail.x() + (avail.width() - w) // 2, avail.y() + max(0, (avail.height() - h) // 3))
+
+    @staticmethod
+    def _shrinkable(label: QLabel) -> QLabel:
+        """A label that may be cut off instead of forcing the window wider (long paths, titles)."""
+
+        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        label.setMinimumWidth(40)
+        return label
+
     def _build_ui(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
@@ -191,7 +222,7 @@ class SimpleWindow(QMainWindow):
         title = QLabel(f"<span style='font-size:18px; font-weight:600'>{PROJECT_NAME}</span>"
                        f"&nbsp;&nbsp;<span style='color:#57606a'>Sharp, all-in-focus images from your "
                        f"z-stacks</span>")
-        header.addWidget(title, stretch=1)
+        header.addWidget(self._shrinkable(title), stretch=1)
         self.results_button = QPushButton("\U0001F4CA Results of this session")
         self.results_button.setToolTip("Table and charts (\u03b5, thickness) of every image measured since the "
                                        "program was started; charts can be opened in separate windows.")
@@ -203,32 +234,36 @@ class SimpleWindow(QMainWindow):
         header.addWidget(self.advanced_button)
         root.addLayout(header)
 
+        # Two lines (images / results): long paths are cut off instead of widening the window.
         folders = QHBoxLayout()
         folders.addWidget(QLabel("<b>Images folder:</b>"))
-        self.dataset_label = QLabel()
+        self.dataset_label = self._shrinkable(QLabel())
         self.dataset_label.setStyleSheet("color:#0969da;")
         folders.addWidget(self.dataset_label, stretch=1)
         b = QPushButton("Change…")
         b.clicked.connect(self._change_dataset)
         folders.addWidget(b)
-        folders.addSpacing(20)
-        folders.addWidget(QLabel("<b>Results saved in:</b>"))
-        self.results_label = QLabel()
+        root.addLayout(folders)
+        results = QHBoxLayout()
+        results.addWidget(QLabel("<b>Results saved in:</b>"))
+        self.results_label = self._shrinkable(QLabel())
         self.results_label.setStyleSheet("color:#57606a;")
-        folders.addWidget(self.results_label, stretch=1)
+        results.addWidget(self.results_label, stretch=1)
         b = QPushButton("Change…")
         b.clicked.connect(self._change_results)
-        folders.addWidget(b)
+        results.addWidget(b)
         self.open_folder_button = QPushButton("📂 Open results folder")
         self.open_folder_button.clicked.connect(self._open_results_folder)
-        folders.addWidget(self.open_folder_button)
-        root.addLayout(folders)
+        results.addWidget(self.open_folder_button)
+        root.addLayout(results)
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(self._build_left())
         split.addWidget(self._build_viewer())
         split.setStretchFactor(1, 1)
-        split.setSizes([400, 1100])
+        split.setChildrenCollapsible(False)
+        left = max(self._left_scroll.minimumWidth(), 400 if self.width() >= 1300 else 0)
+        split.setSizes([left, max(400, self.width() - left - 30)])
         root.addWidget(split, stretch=1)
         self.setCentralWidget(central)
         self._update_folder_labels()
@@ -237,7 +272,15 @@ class SimpleWindow(QMainWindow):
         pane = QWidget()
         v = QVBoxLayout(pane)
         v.setContentsMargins(0, 0, 6, 0)
-        v.addWidget(QLabel("<b>1.</b> Tick the files to process (or process all)"))
+        scroll = QScrollArea()  # on small screens the options scroll instead of being squeezed
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(pane)
+        self._left_scroll = scroll
+        step1 = QLabel("<b>1.</b> Tick the files to process (or process all)")
+        step1.setWordWrap(True)
+        v.addWidget(step1)
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.file_list.currentItemChanged.connect(lambda *_: self._show_current_file())
@@ -255,7 +298,7 @@ class SimpleWindow(QMainWindow):
         v.addWidget(QLabel("<b>2.</b> Choose options and start"))
         detail_row = QHBoxLayout()
         detail_row.addWidget(QLabel("Detail:"))
-        self.detail_combo = QComboBox()
+        self.detail_combo = self._compact(QComboBox())
         for key, text in DETAIL_LEVELS.items():
             self.detail_combo.addItem(text, key)
         self.detail_combo.setToolTip(
@@ -266,7 +309,7 @@ class SimpleWindow(QMainWindow):
         v.addLayout(detail_row)
         fluor_row = QHBoxLayout()
         fluor_row.addWidget(QLabel("Fluorescence:"))
-        self.fluor_combo = QComboBox()
+        self.fluor_combo = self._compact(QComboBox())
         for key, text in FLUORESCENCE_METHODS.items():
             self.fluor_combo.addItem(text, key)
         self.fluor_combo.setToolTip(
@@ -279,19 +322,28 @@ class SimpleWindow(QMainWindow):
         v.addLayout(fluor_row)
 
         v.addSpacing(4)
-        self.measure_check = QCheckBox("Also measure: nuclei, stained area, orientation (\u03b5), thickness")
+        self.measure_check = QCheckBox("Also measure (nuclei, area, \u03b5, thickness)")
         self.measure_check.setChecked(self.analysis.enabled)
         self.measure_check.setToolTip(
-            "After focusing: split chips; count nuclei and measure the stained (myosin) area and fusion index;\n"
+            "After focusing: count nuclei and measure the stained (myosin) area and fusion index;\n"
             "run Directionality on the myosin channel, fit \u03b5, and measure myotube thickness.\n"
             "Channels are recognised from the file (nuclear stain, fluorescence, brightfield). "
             "Results: Measurements.xlsx in the results folder."
         )
         self.measure_check.toggled.connect(self._analysis_changed)
         v.addWidget(self.measure_check)
+        self.split_check = QCheckBox("The images show chips (split them)")
+        self.split_check.setChecked(self.analysis.split_chips)
+        self.split_check.setToolTip(
+            "Tick when each image shows one or more chips: every chip is saved as its own file and\n"
+            "measured separately, and \u03b5 is measured in the central channel of each chip.\n"
+            "Leave unticked for other samples: the whole image is measured.")
+        self.split_check.toggled.connect(lambda *_: self._analysis_changed())
+        v.addWidget(self.split_check)
         chips_row = QHBoxLayout()
+        chips_row.addSpacing(18)
         chips_row.addWidget(QLabel("Chips per image:"))
-        self.chips_combo = QComboBox()
+        self.chips_combo = self._compact(QComboBox())
         for text, value in CHIP_CHOICES:
             self.chips_combo.addItem(text, value)
         self.chips_combo.setCurrentIndex(max(0, self.chips_combo.findData(self.analysis.expected_chips)))
@@ -328,7 +380,19 @@ class SimpleWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color:#57606a;")
         v.addWidget(self.status_label)
-        return pane
+        v.addStretch(1)
+        # Never narrower than its content (otherwise buttons are cut off on the right).
+        bar = scroll.verticalScrollBar().sizeHint().width()
+        scroll.setMinimumWidth(pane.minimumSizeHint().width() + bar + 4)
+        return scroll
+
+    @staticmethod
+    def _compact(combo: QComboBox) -> QComboBox:
+        """A combo box whose width does not follow its longest entry."""
+
+        combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        combo.setMinimumContentsLength(6)
+        return combo
 
     def _build_viewer(self) -> QWidget:
         pane = QWidget()
@@ -338,11 +402,11 @@ class SimpleWindow(QMainWindow):
         top = QHBoxLayout()
         self.image_title = QLabel("<span style='color:#57606a'>Select a file on the left</span>")
         self.image_title.setStyleSheet("font-size:14px; font-weight:600;")
-        top.addWidget(self.image_title, stretch=1)
+        top.addWidget(self._shrinkable(self.image_title), stretch=1)
         self.field_label = QLabel("Position:")
         self.field_label.setVisible(False)
         top.addWidget(self.field_label)
-        self.field_combo = QComboBox()
+        self.field_combo = self._compact(QComboBox())
         self.field_combo.setVisible(False)
         self.field_combo.setToolTip("This file contains several positions (different spots on the chip "
                                     "imaged in the same run). Pick one to view it.")
@@ -357,14 +421,15 @@ class SimpleWindow(QMainWindow):
         self.note_label.setWordWrap(True)
         v.addWidget(self.note_label)
 
-        bar = QHBoxLayout()
+        # Wraps onto a second line when the window is narrow.
+        bar_widget = QWidget()
+        bar = FlowLayout(bar_widget)
         bar.addWidget(QLabel("Show:"))
-        self.channel_bar = QHBoxLayout()
+        self.channel_bar = bar
+        self._bar_fixed = 1  # widgets before the view buttons
         self.channel_group = QButtonGroup(self)
         self.channel_group.setExclusive(True)
         self.channel_group.buttonClicked.connect(lambda *_: self._show_image())
-        bar.addLayout(self.channel_bar)
-        bar.addSpacing(16)
         self.before_button = QPushButton("◐ Compare: best single plane")
         self.before_button.setCheckable(True)
         self.before_button.setToolTip(
@@ -373,26 +438,26 @@ class SimpleWindow(QMainWindow):
         )
         self.before_button.toggled.connect(lambda *_: self._show_image())
         bar.addWidget(self.before_button)
-        bar.addStretch(1)
         fit = QPushButton("Fit")
         fit.clicked.connect(lambda: self.viewer.reset_view())
         bar.addWidget(fit)
         full = QPushButton("⤢ Full screen")
         full.clicked.connect(self._full_screen)
         bar.addWidget(full)
-        v.addLayout(bar)
+        v.addWidget(bar_widget)
 
         self.viewer = ImageView()
-        self.viewer.setMinimumSize(500, 400)
+        self.viewer.setMinimumSize(300, 160)
         self.viewer.setStyleSheet("background:#111;")
         self.viewer.clear_image("No image yet")
         self.viewer.on_rect_drawn = self._area_drawn
         v.addWidget(self.viewer, stretch=1)
         self.viewer_caption = QLabel("")
         self.viewer_caption.setStyleSheet("color:#57606a;")
-        v.addWidget(self.viewer_caption)
+        v.addWidget(self._shrinkable(self.viewer_caption))
 
-        area = QHBoxLayout()
+        area_widget = QWidget()
+        area = FlowLayout(area_widget)
         self.area_label = QLabel("<b>\u03b5 area:</b>")
         area.addWidget(self.area_label)
         self.draw_button = QPushButton("\u25ad Draw area")
@@ -411,10 +476,24 @@ class SimpleWindow(QMainWindow):
                                          "settings (the focused images are reused, nothing is refocused).")
         self.remeasure_button.clicked.connect(self._remeasure)
         area.addWidget(self.remeasure_button)
+        self.rotate_label = QLabel("Rotate:")
+        area.addWidget(self.rotate_label)
+        self.rotate_spin = QDoubleSpinBox()
+        self.rotate_spin.setRange(-45.0, 45.0)
+        self.rotate_spin.setSingleStep(0.5)
+        self.rotate_spin.setDecimals(1)
+        self.rotate_spin.setSuffix("\u00b0")
+        self.rotate_spin.setKeyboardTracking(False)
+        self.rotate_spin.setToolTip(
+            "Turn this image a little (degrees; + = clockwise) before measuring, e.g. so the channel or\n"
+            "the myotubes are straight. The picture turns as you change it; press \u201cMeasure again\u201d to "
+            "measure the turned image.\nThe focused image files are not changed.")
+        self.rotate_spin.valueChanged.connect(self._rotation_changed)
+        area.addWidget(self.rotate_spin)
         self.area_info = QLabel("")
         self.area_info.setStyleSheet("color:#57606a;")
-        area.addWidget(self.area_info, stretch=1)
-        v.addLayout(area)
+        area.addWidget(self.area_info)
+        v.addWidget(area_widget)
 
         line = QFrame()
         line.setFrameShape(QFrame.Shape.HLine)
@@ -427,6 +506,7 @@ class SimpleWindow(QMainWindow):
             b.clicked.connect(lambda _=False, r=rating: self._save_feedback(r))
             fb.addWidget(b)
         self.feedback_note = QLineEdit()
+        self.feedback_note.setMinimumWidth(80)
         self.feedback_note.setPlaceholderText("Optional note (e.g. 'left side blurry')")
         fb.addWidget(self.feedback_note, stretch=1)
         v.addLayout(fb)
@@ -441,7 +521,7 @@ class SimpleWindow(QMainWindow):
         )
 
     def _change_dataset(self) -> None:
-        value = QFileDialog.getExistingDirectory(self, "Select the folder with your ND2 or TIFF files", self.dataset_root)
+        value = QFileDialog.getExistingDirectory(self, "Select the folder with your ND2, TIFF or PNG files", self.dataset_root)
         if not value:
             return
         follow = not self.results_root or self.results_root == self.dataset_root
@@ -495,7 +575,7 @@ class SimpleWindow(QMainWindow):
         current = self.file_list.currentItem().data(Qt.ItemDataRole.UserRole) if self.file_list.currentItem() else None
         self.file_list.clear()
         if not self.dataset_root or not Path(self.dataset_root).is_dir():
-            self.status_label.setText("Choose the folder that contains your ND2 or TIFF files (Change… at the top).")
+            self.status_label.setText("Choose the folder that contains your ND2, TIFF or PNG files (Change… at the top).")
             return
         root = Path(self.dataset_root)
         found = {f.resolve() for pat in IMAGE_PATTERNS for f in root.glob(pat) if f.is_file()}
@@ -573,7 +653,7 @@ class SimpleWindow(QMainWindow):
         if not files:
             all_files = self._processable_files()
             if not all_files:
-                self._message("There are no ND2 or TIFF files to process in this folder.")
+                self._message("There are no ND2, TIFF or PNG files to process in this folder.")
                 return
             answer = QMessageBox.question(self, WINDOW_TITLE,
                                           f"No files are ticked. Process all {len(all_files)} files?")
@@ -756,12 +836,13 @@ class SimpleWindow(QMainWindow):
         previous = self.channel_group.checkedButton().text() if self.channel_group.checkedButton() else None
         for b in list(self.channel_group.buttons()):
             self.channel_group.removeButton(b)
+            self.channel_bar.removeWidget(b)
             b.deleteLater()
-        for name in names:
+        for i, name in enumerate(names):
             b = QPushButton(name)
             b.setCheckable(True)
             self.channel_group.addButton(b)
-            self.channel_bar.addWidget(b)
+            self.channel_bar.insertWidget(self._bar_fixed + i, b)
         buttons = self.channel_group.buttons()
         if buttons:
             match = [b for b in buttons if b.text() == previous]
@@ -802,6 +883,8 @@ class SimpleWindow(QMainWindow):
             self.viewer.clear_image("Image file not found — try processing this file again.")
             self.viewer_caption.setText("")
             return
+        turned = self._current_view() not in SOURCE_VIEWS_EXCLUDED
+        self.viewer.set_rotation(self._current_rotation() if turned else 0.0)
         self.viewer.load_image(path, keep_view=not reset)
         self.viewer_caption.setText(f"{caption}   ·   scroll to zoom, drag to move   ·   {path.name}")
         self._show_area_boxes()
@@ -845,6 +928,31 @@ class SimpleWindow(QMainWindow):
         b = self.channel_group.checkedButton()
         return b.text() if b else ""
 
+    def _current_rotation(self) -> float:
+        row = self._row()
+        if row is None or not self.results_root:
+            return 0.0
+        return load_rotations(Path(self.results_root)).get(image_base(row), 0.0)
+
+    def _rotation_changed(self, value: float) -> None:
+        row = self._row()
+        if row is None or not self.results_root:
+            return
+        if abs(value - self._current_rotation()) < 1e-6:
+            return
+        save_rotation(Path(self.results_root), image_base(row), value)
+        cleared = ""
+        if self._drawn_areas():
+            # Drawn areas belong to the previous turn of the image.
+            save_area(Path(self.results_root), image_base(row), None)
+            cleared = " The drawn areas were removed (draw them again on the turned image)."
+        if self._current_view() not in SOURCE_VIEWS_EXCLUDED:
+            self.viewer.set_rotation(value)
+        self._show_area_boxes()
+        self._update_area_tools()
+        self.status_label.setText(f"Rotation set to {value:g}°. Press “Measure again” to measure "
+                                  f"the turned image.{cleared}")
+
     def _drawn_areas(self) -> list:
         row = self._row()
         if row is None or not self.results_root:
@@ -860,17 +968,27 @@ class SimpleWindow(QMainWindow):
     def _update_area_tools(self) -> None:
         row = self._row()
         measured = row is not None and bool(row.get("channel_tifs")) and self.analysis.enabled
-        for w in (self.area_label, self.draw_button, self.clear_area_button, self.remeasure_button, self.area_info):
+        for w in (self.area_label, self.draw_button, self.clear_area_button, self.remeasure_button, self.area_info,
+                  self.rotate_label, self.rotate_spin):
             w.setVisible(measured)
+        self.rotate_spin.blockSignals(True)
+        self.rotate_spin.setValue(self._current_rotation() if measured else 0.0)
+        self.rotate_spin.blockSignals(False)
         if not measured:
             if self.draw_button.isChecked():
                 self.draw_button.setChecked(False)
             return
         n = len(self._drawn_areas())
         self.clear_area_button.setEnabled(n > 0)
-        self.area_info.setText(f"{n} drawn area(s) (cyan)" if n else
-                               "automatic: central channel of each chip" if self.analysis.orientation_area == "channel"
-                               else "whole chip")
+        if n:
+            text = f"ε: {n} drawn area(s) (cyan)"
+        elif not self.analysis.split_chips:
+            text = "ε: whole image"
+        elif self.analysis.orientation_area == "channel":
+            text = "ε: central channel of each chip (automatic)"
+        else:
+            text = "ε: whole chip"
+        self.area_info.setText(text)
 
     def _toggle_draw(self, on: bool) -> None:
         if on and self._current_view() in REDUCED_VIEWS:
@@ -975,7 +1093,9 @@ class SimpleWindow(QMainWindow):
 
     def _analysis_changed(self, *_args, save: bool = True) -> None:
         self.analysis.enabled = self.measure_check.isChecked()
+        self.analysis.split_chips = self.split_check.isChecked()
         self.analysis.expected_chips = self.chips_combo.currentData()
+        self.split_check.setEnabled(self.analysis.enabled)
         self.chips_combo.setEnabled(self.analysis.enabled and self.analysis.split_chips)
         self.analysis_settings_button.setEnabled(self.analysis.enabled)
         if hasattr(self, "draw_button"):
