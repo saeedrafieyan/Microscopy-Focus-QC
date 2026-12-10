@@ -63,8 +63,8 @@ Each result appears as soon as its file is finished (usually a few seconds).
 | File | Use it for |
 |------|------------|
 | `<file>_<channel>.tif` | **Analysis** (Fiji/ImageJ, counting, measuring). 16-bit with the microscope's original intensity values and pixel size. |
-| `<file>_<channel>.png` | Viewing, slides, e-mail. |
-| `<file>_composite.png` | Colour merge of all channels. |
+| `<file>_<channel>.png` | Viewing, slides, e-mail. Has a scale bar (bottom right) when the file records the pixel size. |
+| `<file>_composite.png` | Colour merge of all channels, with the same scale bar. |
 | `<file>_composite.tif` | The fluorescence channels in one file (ImageJ composite: opens in Fiji in colour, original values). |
 | `summary.csv` | One line per image with the verdict and a short explanation (opens in Excel). |
 | `feedback.csv` | Your 👍/👎 ratings. |

@@ -161,12 +161,18 @@ def _safe(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._+-]+", "_", text).strip("_") or "image"
 
 
-def _save_png(unit_or_rgb: np.ndarray, path: Path) -> None:
+def _save_png(unit_or_rgb: np.ndarray, path: Path, pixel_size_um: float | None = None) -> None:
+    """Save a 0..1 picture. With ``pixel_size_um`` a scale bar is drawn (PNG only; TIFFs stay data)."""
+
     from PIL import Image
 
+    from chip_focus_qc.scale_bar import draw_scale_bar
+
     path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.fromarray((np.clip(unit_or_rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
+    draw_scale_bar(img, pixel_size_um)
     # compress_level=1: ~5x faster than the default with slightly larger files.
-    Image.fromarray((np.clip(unit_or_rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)).save(path, compress_level=1)
+    img.save(path, compress_level=1)
 
 
 def _save_tiff(image: np.ndarray, path: Path, source_dtype: str, pixel_size_um: float | None) -> None:
@@ -218,17 +224,21 @@ def save_composite_tiff(channels: list[tuple[str, np.ndarray]], path: Path, sour
     return True
 
 
-def _depth_png(depth: np.ndarray, num_z: int, path: Path) -> None:
+def _depth_png(depth: np.ndarray, num_z: int, path: Path, pixel_size_um: float | None = None) -> None:
     """Colour depth map (diagnostic), downsampled to <= 1600 px wide."""
 
     from matplotlib import colormaps
     from PIL import Image
 
+    from chip_focus_qc.scale_bar import draw_scale_bar
+
     step = max(1, int(np.ceil(depth.shape[1] / 1600)))
     unit = np.clip(depth[::step, ::step] / max(num_z - 1, 1), 0.0, 1.0)
     lut = (colormaps["viridis"](np.linspace(0.0, 1.0, 256))[:, :3] * 255).astype(np.uint8)
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(lut[(unit * 255).astype(np.uint8)]).save(path, compress_level=1)
+    img = Image.fromarray(lut[(unit * 255).astype(np.uint8)])
+    draw_scale_bar(img, pixel_size_um * step if pixel_size_um else None)
+    img.save(path, compress_level=1)
 
 
 # --------------------------------------------------------------------------- verdicts
@@ -340,6 +350,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
     _report(focus_share, "saving images")
     channel_pngs, channel_tifs, best_pngs, depth_pngs = {}, {}, {}, {}
     comp_final, comp_best = [], []
+    px = field.pixel_size_um
     jobs = []  # file writing runs in parallel (compression releases the GIL)
     for name, r, v, final, num_z in per_channel:
         tag = f"{base}_{_safe(name)}"
@@ -348,15 +359,16 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         tif = out_dir / f"{tag}.tif"
         png = out_dir / f"{tag}.png"
         jobs.append((_save_tiff, final, tif, field.source_dtype, field.pixel_size_um))
-        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path), final, rng, png))
+        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path, px), final, rng, png))
         channel_tifs[name], channel_pngs[name] = str(tif), str(png)
         # Same display range for the best plane so before/after is a fair comparison.
         best_png = details / f"{tag}_best_plane.png"
-        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path), r.best_plane, rng, best_png))
+        jobs.append((lambda img, rng_, path: _save_png(_to_unit(img, *rng_), path, px), r.best_plane, rng,
+                     best_png))
         best_pngs[name] = str(best_png)
         if num_z > 1:
             dp = details / f"{tag}_depth.png"
-            jobs.append((_depth_png, r.depth, num_z, dp))
+            jobs.append((_depth_png, r.depth, num_z, dp, px))
             depth_pngs[name] = str(dp)
         comp_final.append((name, final, rng))
         comp_best.append((name, r.best_plane, rng))
@@ -369,10 +381,10 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             jobs.append((save_composite_tiff, [(n, f) for n, f, _ in comp_final], ctif, field.source_dtype,
                          field.pixel_size_um, infos))
         composite_png = str(out_dir / f"{base}_composite.png")
-        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path), comp_final,
+        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path, px), comp_final,
                      Path(composite_png)))
         best_composite_png = str(details / f"{base}_composite_best_plane.png")
-        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path), comp_best,
+        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path, px), comp_best,
                      Path(best_composite_png)))
     _run_jobs(jobs)
 

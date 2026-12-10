@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chip-focus-qc"
-version = "0.4.2"
+version = "0.4.3"
 description = "Microscopy-Focus-QC: center-weighted focus QC and all-in-focus fusion for Nikon ND2 z-stacks of cell-culture chips."
 readme = "README.md"
 requires-python = ">=3.10"

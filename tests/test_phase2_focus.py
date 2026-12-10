@@ -253,3 +253,24 @@ def test_tiff_channel_metadata(tmp_path):
     info = next(iter_tiff_fields(p)).channel_info
     assert info["Nuclei"].nuclear and not info["Myo"].nuclear and info["Trans"].transmitted
     assert info["Myo"].color == (0.0, 1.0, 0.0)
+
+
+def test_scale_bar_on_pictures(tmp_path):
+    from PIL import Image
+
+    from chip_focus_qc.focus_images import _save_png
+    from chip_focus_qc.scale_bar import label_for, nice_length_um
+
+    assert nice_length_um(2000.0) == 200.0       # 18% of 2000 µm = 360 -> 200
+    assert nice_length_um(600.0) == 100.0
+    assert label_for(2000.0) == "2 mm" and label_for(50.0) == "50 \u00b5m"
+
+    img = np.zeros((400, 600), dtype=np.float32)
+    _save_png(img, tmp_path / "bar.png", 1.0)
+    _save_png(img, tmp_path / "plain.png", None)
+    bar = np.asarray(Image.open(tmp_path / "bar.png"))
+    plain = np.asarray(Image.open(tmp_path / "plain.png"))
+    assert plain.max() == 0
+    # 600 µm wide -> 100 µm bar = 100 white pixels, bottom-right.
+    row = bar[400 - 14]
+    assert (row == 255).sum() >= 95 and np.flatnonzero(row == 255).min() > 300

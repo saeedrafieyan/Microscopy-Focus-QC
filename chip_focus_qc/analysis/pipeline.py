@@ -215,7 +215,7 @@ def analyze_image(
             for name, crop in crops:
                 tif = chips_dir / f"{tag}_{_safe(name)}.tif"
                 _save_tiff(crop, tif, source_dtype, pixel_size_um)
-                _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"))
+                _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"), pixel_size_um)
                 files[name] = str(tif)
             comp = chips_dir / f"{tag}_composite.tif"
             if save_composite_tiff(crops, comp, source_dtype, pixel_size_um, infos):
@@ -305,7 +305,7 @@ def analyze_image(
                 s = t.summary()
                 ov = details / "thickness" / f"{tag}_{_safe(target)}_thickness.png"
                 ov_rgb = thickness_overlay(img, t)
-                _save_png(ov_rgb, ov)
+                _save_png(ov_rgb, ov, pixel_size_um)
                 if thick_canvas is None:
                     full = dict(channels)[target]
                     lo, hi = np.percentile(full[:: max(1, h // 1024), :: max(1, w // 1024)], (1, 99.7))
@@ -346,7 +346,8 @@ def analyze_image(
     if settings.split_chips or used_areas:
         base_rgb = make_composite([(n, img, ranges[n]) for n, img in channels], infos)
         overlay_png = str(details / f"{base}_chips.png")
-        _save_png(chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas) / 255.0, Path(overlay_png))
+        _save_png(chip_overlay(base_rgb, chips if settings.split_chips else [], used_areas) / 255.0, Path(overlay_png),
+                  pixel_size_um)
     directionality_png = ""
     if curves:
         directionality_png = str(details / f"{base}_directionality.png")
@@ -354,11 +355,11 @@ def analyze_image(
     general_png = ""
     if gen_canvas is not None:
         general_png = str(details / f"{base}_nuclei_area.png")
-        _save_png(gen_canvas, Path(general_png))
+        _save_png(gen_canvas, Path(general_png), pixel_size_um)
     thickness_png = ""
     if thick_canvas is not None:
         thickness_png = str(details / f"{base}_thickness.png")
-        _save_png(thick_canvas, Path(thickness_png))
+        _save_png(thick_canvas, Path(thickness_png), pixel_size_um)
 
     return {
         "epsilon_rows": eps_rows,
