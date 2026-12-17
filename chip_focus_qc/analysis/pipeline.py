@@ -213,6 +213,7 @@ def analyze_image(
     progress=None,
     infos: dict | None = None,
     rotation: float = 0.0,
+    plain_pictures: bool = False,
 ) -> dict:
     """Run chip splitting + measurements. Returns rows for the tables and a short
     human-readable text for the summary. ``areas``: hand-drawn orientation areas
@@ -258,7 +259,8 @@ def analyze_image(
             for name, crop in crops:
                 tif = chips_dir / f"{tag}_{_safe(name)}.tif"
                 _save_tiff(crop, tif, source_dtype, pixel_size_um)
-                _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"), pixel_size_um)
+                _save_png(_to_unit(crop, *ranges[name]), tif.with_suffix(".png"), pixel_size_um,
+                          also_plain=plain_pictures)
                 files[name] = str(tif)
             comp = chips_dir / f"{tag}_composite.tif"
             if save_composite_tiff(crops, comp, source_dtype, pixel_size_um, infos):
@@ -410,11 +412,11 @@ def analyze_image(
     general_png = ""
     if gen_canvas is not None:
         general_png = str(details / f"{base}_nuclei_area.png")
-        _save_png(gen_canvas, Path(general_png), pixel_size_um)
+        _save_png(gen_canvas, Path(general_png), pixel_size_um, also_plain=plain_pictures)
     thickness_png = ""
     if thick_canvas is not None:
         thickness_png = str(details / f"{base}_thickness.png")
-        _save_png(thick_canvas, Path(thickness_png), pixel_size_um)
+        _save_png(thick_canvas, Path(thickness_png), pixel_size_um, also_plain=plain_pictures)
 
     return {
         "epsilon_rows": eps_rows,

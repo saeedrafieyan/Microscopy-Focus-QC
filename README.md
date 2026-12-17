@@ -67,6 +67,7 @@ Each result appears as soon as its file is finished (usually a few seconds).
 | `<file>_<channel>.tif` | **Analysis** (Fiji/ImageJ, counting, measuring). 16-bit with the microscope's original intensity values and pixel size. |
 | `<file>_<channel>.png` | Viewing, slides, e-mail. Has a scale bar (bottom right) when the file records the pixel size. |
 | `<file>_composite.png` | Colour merge of all channels, with the same scale bar. |
+| `Without scale bar/` | Only when **Also save pictures without scale bar** is ticked: the same pictures without the bar (also for chips, and for the *Nuclei & area* and *Thickness* pictures in `_details/`). |
 | `<file>_composite.tif` | The fluorescence channels in one file (ImageJ composite: opens in Fiji in colour, original values). |
 | `summary.csv` | One line per image with the verdict and a short explanation (opens in Excel). |
 | `feedback.csv` | Your 👍/👎 ratings. |
@@ -156,7 +157,7 @@ python -m chip_focus_qc focus --input "D:\My images" --output "D:\My images"
 Maximum detail is the default (`--detail standard` is a little faster); `--device cpu` avoids the graphics card.
 Add `--measure` to also measure nuclei, stained area, ε and thickness (`--split-chips` or
 `--chips 3` to split chips; `--include-pictures` to also take PNG/JPEG files from the folder,
-`--pixel-size 0.65` for pictures without one)
+`--pixel-size 0.65` for pictures without one, `--also-without-scale-bar` for copies of the pictures without the bar)
 (`--no-nuclei`, `--no-bandpass`, `--no-equalize`, `--no-thickness`, `--no-thickness-brightfield`, `--channel FITC`,
 `--epsilon-area whole` adjust it). `--fluorescence edf` uses the sharpest-plane method for
 fluorescence too.

@@ -14,7 +14,7 @@ SETTINGS_PATH = Path.home() / ".microscopy_focus_qc.json"
 #: (2: "maximum" detail; 3: chips are no longer split unless "These are chips" is ticked).
 SETTINGS_VERSION = "3"
 DEFAULTS = {"dataset_root": "", "output_root": "", "results_root": "", "detail": "maximum", "analysis": "",
-            "fluorescence": "max", "settings_version": SETTINGS_VERSION}
+            "fluorescence": "max", "plain_pictures": "False", "settings_version": SETTINGS_VERSION}
 
 
 def load_settings() -> dict:

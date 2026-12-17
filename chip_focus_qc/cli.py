@@ -118,6 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     focus.add_argument("--no-orientation", action="store_true")
     focus.add_argument("--no-nuclei", action="store_true",
                        help="Skip nuclei count, stained area and fusion index.")
+    focus.add_argument("--also-without-scale-bar", action="store_true",
+                       help="Also save every picture (PNG) without its scale bar, in 'Without scale bar'.")
     focus.add_argument("--include-nikon-focused", action="store_true",
                        help="Also use Nikon 'Focused EDF' files (as-is) instead of skipping them.")
     focus.add_argument("--fluorescence", choices=["max", "edf"], default="max",
@@ -234,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
 
         run_focus_images(files, args.output, detail=args.detail, device=args.device, on_file_done=_progress,
                          analysis=analysis, skip_already_focused=not args.include_nikon_focused,
-                         fluorescence=args.fluorescence)
+                         fluorescence=args.fluorescence, plain_pictures=args.also_without_scale_bar)
         return 0
 
     config = _config_from_args(args)

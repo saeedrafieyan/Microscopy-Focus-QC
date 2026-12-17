@@ -99,10 +99,10 @@ class FocusWorker(QObject):
     failed = Signal(str)
 
     def __init__(self, files: list[Path], results_root: Path, detail: str, analysis: AnalysisSettings,
-                 fluorescence: str = "max") -> None:
+                 fluorescence: str = "max", plain_pictures: bool = False) -> None:
         super().__init__()
         self.files, self.results_root, self.detail, self.analysis = files, results_root, detail, analysis
-        self.fluorescence = fluorescence
+        self.fluorescence, self.plain_pictures = fluorescence, plain_pictures
         self._stop = False
 
     def stop(self) -> None:
@@ -124,7 +124,7 @@ class FocusWorker(QObject):
                 should_stop=lambda: self._stop, analysis=self.analysis,
                 # The window decides which Nikon-focused files to include (only ticked ones).
                 skip_already_focused=False, fluorescence=self.fluorescence,
-                on_progress=self._progress,
+                on_progress=self._progress, plain_pictures=self.plain_pictures,
             )
             self.finished.emit(table)
         except Exception as exc:  # surfaced to the user, never a silent freeze
@@ -138,13 +138,15 @@ class RemeasureWorker(QObject):
     finished = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, results_root: Path, rows: list[dict], analysis: AnalysisSettings) -> None:
+    def __init__(self, results_root: Path, rows: list[dict], analysis: AnalysisSettings,
+                 plain_pictures: bool = False) -> None:
         super().__init__()
         self.results_root, self.rows, self.analysis = results_root, rows, analysis
+        self.plain_pictures = plain_pictures
 
     def run(self) -> None:
         try:
-            self.finished.emit(remeasure(self.results_root, self.rows, self.analysis))
+            self.finished.emit(remeasure(self.results_root, self.rows, self.analysis, self.plain_pictures))
         except Exception as exc:
             LOGGER.exception("Re-measuring failed")
             self.failed.emit(str(exc))
@@ -320,6 +322,14 @@ class SimpleWindow(QMainWindow):
         )
         fluor_row.addWidget(self.fluor_combo, stretch=1)
         v.addLayout(fluor_row)
+        self.plain_check = QCheckBox("Also save pictures without scale bar")
+        self.plain_check.setToolTip(
+            "Every picture (PNG) gets a scale bar. Tick to also save a copy of each picture without it,\n"
+            "in the sub-folder \u201cWithout scale bar\u201d next to the pictures (e.g. for figures).\n"
+            "The TIFF files never have a scale bar.")
+        self.plain_check.setChecked(str(load_settings().get("plain_pictures")) == "True")
+        self.plain_check.toggled.connect(lambda on: save_settings({"plain_pictures": bool(on)}))
+        v.addWidget(self.plain_check)
 
         v.addSpacing(4)
         self.measure_check = QCheckBox("Also measure (nuclei, area, \u03b5, thickness)")
@@ -675,7 +685,7 @@ class SimpleWindow(QMainWindow):
 
         self._thread = QThread()
         self._worker = FocusWorker([Path(f) for f in files], Path(self.results_root), detail, self.analysis,
-                                   fluorescence)
+                                   fluorescence, self.plain_check.isChecked())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.file_done.connect(self._on_file_done)
@@ -1057,7 +1067,7 @@ class SimpleWindow(QMainWindow):
         self.run_button.setEnabled(False)
         self.status_label.setText(f"Measuring {rows[0].get('File')} again\u2026")
         self._thread = QThread()
-        self._worker = RemeasureWorker(Path(self.results_root), rows, self.analysis)
+        self._worker = RemeasureWorker(Path(self.results_root), rows, self.analysis, self.plain_check.isChecked())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.finished.connect(self._on_remeasured)

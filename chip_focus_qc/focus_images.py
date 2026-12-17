@@ -161,11 +161,16 @@ def _safe(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._+-]+", "_", text).strip("_") or "image"
 
 
+#: sub-folder for copies of the pictures without a scale bar (option "also without scale bar")
+PLAIN_DIR = "Without scale bar"
+
+
 def _save_png(unit_or_rgb: np.ndarray, path: Path, pixel_size_um: float | None = None,
-              channel: tuple[str, object] | None = None) -> None:
+              channel: tuple[str, object] | None = None, also_plain: bool = False) -> None:
     """Save a 0..1 picture. With ``pixel_size_um`` a scale bar is drawn (PNG only; TIFFs stay data).
     The pixel size, the bar's position and (``channel`` = (name, ChannelInfo)) the channel are stored
-    in the PNG, so the picture can be measured again later (see picture_io)."""
+    in the PNG, so the picture can be measured again later (see picture_io). ``also_plain``: also
+    save a copy without the bar in the sub-folder ``PLAIN_DIR``."""
 
     from PIL import Image, PngImagePlugin
 
@@ -174,15 +179,19 @@ def _save_png(unit_or_rgb: np.ndarray, path: Path, pixel_size_um: float | None =
 
     path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.fromarray((np.clip(unit_or_rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
-    box = draw_scale_bar(img, pixel_size_um)
     meta = PngImagePlugin.PngInfo()
     if pixel_size_um:
         meta.add_text(KEY_PIXEL, repr(float(pixel_size_um)))
-    if box:
-        meta.add_text(KEY_SCALE_BAR, json.dumps([int(v) for v in box]))
     if channel is not None:
         name, info = channel
         meta.add_text(KEY_CHANNEL, json.dumps({"name": name, "info": info.as_dict() if info else None}))
+    if also_plain:
+        plain = path.parent / PLAIN_DIR / path.name
+        plain.parent.mkdir(parents=True, exist_ok=True)
+        img.save(plain, compress_level=1, pnginfo=meta)
+    box = draw_scale_bar(img, pixel_size_um)
+    if box:
+        meta.add_text(KEY_SCALE_BAR, json.dumps([int(v) for v in box]))
     # compress_level=1: ~5x faster than the default with slightly larger files.
     img.save(path, compress_level=1, pnginfo=meta)
 
@@ -324,7 +333,7 @@ def output_dir_for(output_root: Path) -> Path:
 
 def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=None,
                   fluorescence: str = "max", areas: dict | None = None, rotation: float = 0.0,
-                  progress=None) -> dict:
+                  plain_pictures: bool = False, progress=None) -> dict:
     """``progress(fraction, text)`` reports progress within this field (0..1)."""
 
     started = time.perf_counter()
@@ -373,7 +382,8 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
         png = out_dir / f"{tag}.png"
         jobs.append((_save_tiff, final, tif, field.source_dtype, field.pixel_size_um))
         ch = (name, info_for(name, infos))
-        jobs.append((lambda img, rng_, path, ch=ch: _save_png(_to_unit(img, *rng_), path, px, ch), final, rng, png))
+        jobs.append((lambda img, rng_, path, ch=ch: _save_png(_to_unit(img, *rng_), path, px, ch, plain_pictures),
+                     final, rng, png))
         channel_tifs[name], channel_pngs[name] = str(tif), str(png)
         # Same display range for the best plane so before/after is a fair comparison.
         best_png = details / f"{tag}_best_plane.png"
@@ -395,7 +405,8 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             jobs.append((save_composite_tiff, [(n, f) for n, f, _ in comp_final], ctif, field.source_dtype,
                          field.pixel_size_um, infos))
         composite_png = str(out_dir / f"{base}_composite.png")
-        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path, px), comp_final,
+        jobs.append((lambda items, path: _save_png(make_composite(items, infos), path, px, None, plain_pictures),
+                     comp_final,
                      Path(composite_png)))
         best_composite_png = str(details / f"{base}_composite_best_plane.png")
         jobs.append((lambda items, path: _save_png(make_composite(items, infos), path, px), comp_best,
@@ -425,7 +436,7 @@ def process_field(field: ND2Field, out_dir: Path, *, detail: str, ops, analysis=
             channels=[(name, final) for name, _, _, final, _ in per_channel],
             pixel_size_um=field.pixel_size_um, source_dtype=field.source_dtype,
             out_dir=out_dir, settings=analysis, areas=areas, infos=infos, rotation=rotation,
-            progress=lambda f, t: _report(focus_share + 0.03 + (0.97 - focus_share) * f, t),
+            plain_pictures=plain_pictures, progress=lambda f, t: _report(focus_share + 0.03 + (0.97 - focus_share) * f, t),
         )
         extra = {"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
                  "chip_files": json.dumps(res["chip_files"]), "directionality_png": res["directionality_png"],
@@ -490,7 +501,7 @@ def iter_fields(path: Path):
 
 
 def process_file(path: Path, out_dir: Path, *, detail: str = DEFAULT_DETAIL, ops=None, analysis=None,
-                 fluorescence: str = "max", progress=None) -> list[dict]:
+                 fluorescence: str = "max", plain_pictures: bool = False, progress=None) -> list[dict]:
     """``progress(fraction, text)``: progress within the current field (fields are not counted
     in advance, so multi-position files restart the fraction per field)."""
 
@@ -510,7 +521,8 @@ def process_file(path: Path, out_dir: Path, *, detail: str = DEFAULT_DETAIL, ops
             cb = (lambda fr, text, prefix=prefix: progress(fr, f"{prefix}: {text}" if prefix else text))
         rows.append(process_field(f, out_dir, detail=detail, ops=ops, analysis=analysis,
                                   fluorescence=fluorescence, areas=areas.get(_safe(f.base_name)),
-                                  rotation=rotations.get(_safe(f.base_name), 0.0), progress=cb))
+                                  rotation=rotations.get(_safe(f.base_name), 0.0),
+                                  plain_pictures=plain_pictures, progress=cb))
     return rows
 
 
@@ -601,7 +613,7 @@ def _json_dict(value) -> dict:
         return {}
 
 
-def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
+def remeasure(output_root: Path, rows: list[dict], analysis, plain_pictures: bool = False) -> list[dict]:
     """Measure again from the saved focused images (no refocusing), e.g. after an area of
     interest was drawn. ``rows``: all summary rows of one file. Returns the updated rows."""
 
@@ -634,6 +646,7 @@ def remeasure(output_root: Path, rows: list[dict], analysis) -> list[dict]:
             channels=channels, pixel_size_um=pixel or (default_px if default_px > 0 else None), source_dtype=dtype,
             out_dir=out_dir, settings=analysis, areas=areas.get(base),
             infos=infos_from_json(_json_dict(row.get("channel_info"))), rotation=rotations.get(base, 0.0),
+            plain_pictures=plain_pictures,
         )
         new = dict(row)
         new.update({"Analysis": res["text"], "chips_overlay_png": res["overlay_png"],
@@ -800,6 +813,7 @@ def run_focus_images(
     skip_already_focused: bool = True,
     fluorescence: str = "max",
     on_progress=None,
+    plain_pictures: bool = False,
 ) -> pd.DataFrame:
     """Make focused images for ``files`` (ND2 or TIFF), optionally followed by analysis
     (chip splitting, epsilon, myotube thickness; see ``analysis.pipeline``).
@@ -810,6 +824,7 @@ def run_focus_images(
     ``on_file_done(rows, file_name, index, total)`` is called after each file;
     ``should_stop()`` lets the GUI cancel between files.
     ``on_progress(fraction, text)`` reports overall progress (0..1) while a file is worked on.
+    ``plain_pictures``: also save the pictures without a scale bar (sub-folder ``PLAIN_DIR``).
     """
 
     out_dir = output_dir_for(output_root)
@@ -834,7 +849,7 @@ def run_focus_images(
                     LOGGER.exception("on_progress callback failed")
         try:
             file_rows = process_file(path, out_dir, detail=detail, ops=ops, analysis=analysis,
-                                     fluorescence=fluorescence, progress=cb)
+                                     fluorescence=fluorescence, plain_pictures=plain_pictures, progress=cb)
         except Exception as exc:  # a damaged file must never stop the batch
             LOGGER.warning("Could not process %s: %s", path, exc)
             file_rows = [error_row(path, f"{type(exc).__name__}: {exc}")]

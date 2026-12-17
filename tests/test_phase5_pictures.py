@@ -211,3 +211,25 @@ def test_window_fits_a_small_laptop_screen_and_rotates(tmp_path, monkeypatch):
     assert w.analysis.split_chips and w.chips_combo.isEnabled()
     w.close()
     app.processEvents()
+
+
+def test_pictures_can_also_be_saved_without_scale_bar(tmp_path):
+    from PIL import Image
+
+    from chip_focus_qc.focus_images import PLAIN_DIR
+
+    _save_png(_myotube_picture(), tmp_path / "tubes.png", 1.0)
+    out = tmp_path / "out"
+    run_focus_images([tmp_path / "tubes.png"], out, device="numpy",
+                     analysis=AnalysisSettings(enabled=True, orientation=False))
+    assert not (out / FOCUSED_DIR / PLAIN_DIR).exists()  # off by default
+    run_focus_images([tmp_path / "tubes.png"], out, device="numpy", plain_pictures=True,
+                     analysis=AnalysisSettings(enabled=True, orientation=False))
+    with_bar = np.asarray(Image.open(out / FOCUSED_DIR / "tubes_Picture.png"))
+    plain = np.asarray(Image.open(out / FOCUSED_DIR / PLAIN_DIR / "tubes_Picture.png"))
+    assert with_bar.shape == plain.shape
+    diff = with_bar != plain
+    ys, xs = np.nonzero(diff)
+    assert diff.sum() > 50 and ys.min() > 200 and xs.min() > 200  # they differ only at the bar (bottom right)
+    # The plain copy can be measured again too (it keeps pixel size and channel).
+    assert read_picture(out / FOCUSED_DIR / PLAIN_DIR / "tubes_Picture.png")[1:3] == (["Picture"], 1.0)
