@@ -27,7 +27,37 @@ def is_tiff(path: Path) -> bool:
     return Path(path).suffix.lower() in TIFF_SUFFIXES
 
 
+#: Resolutions of at most this many pixels per inch are screen/print settings written by ordinary
+#: software (72, 96, 300 dpi ...), not a microscope calibration (that would be >= 21 um per pixel).
+MAX_PRINT_DPI = 1200.0
+
+
+def _ome_pixel_size_um(tif) -> float | None:
+    try:
+        if not tif.is_ome:
+            return None
+        xml = tif.ome_metadata or ""
+        m = re.search(r'<(?:\w+:)?Pixels\b[^>]*', xml)
+        if not m:
+            return None
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(0)))
+        size = float(attrs.get("PhysicalSizeX", "") or 0)
+        if size <= 0:
+            return None
+        unit = attrs.get("PhysicalSizeXUnit", "\u00b5m").strip().lower().replace("\u03bc", "\u00b5")
+        factor = {"\u00b5m": 1.0, "um": 1.0, "micron": 1.0, "nm": 1e-3, "mm": 1e3, "cm": 1e4, "m": 1e6}.get(unit)
+        return size * factor if factor else None
+    except Exception:
+        return None
+
+
 def _pixel_size_um(tif, page) -> float | None:
+    """Pixel size in um: OME PhysicalSizeX, else the resolution tags with ImageJ's unit, else the
+    resolution tags in inch/cm, unless they are only a screen/print setting (then unknown)."""
+
+    ome = _ome_pixel_size_um(tif)
+    if ome:
+        return ome
     try:
         ij = tif.imagej_metadata or {}
         res = page.tags.get("XResolution")
@@ -42,6 +72,9 @@ def _pixel_size_um(tif, page) -> float | None:
             return _UNIT_TO_UM[unit] / per_unit
         ru = page.tags.get("ResolutionUnit")
         ru = int(ru.value) if ru is not None else 1
+        per_inch = per_unit * (2.54 if ru == 3 else 1.0)
+        if ru in (2, 3) and per_inch <= MAX_PRINT_DPI:
+            return None  # e.g. 72 dpi from an image editor: no calibration
         if ru == 3:  # centimetre
             return 1e4 / per_unit
         if ru == 2:  # inch

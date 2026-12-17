@@ -78,8 +78,9 @@ def draw_scale_bar(image, pixel_size_um: float | None):
     white = 255 if mode == "L" else (255, 255, 255)
     black = 0 if mode == "L" else (0, 0, 0)
     draw = ImageDraw.Draw(image)
+    # PIL rectangles include both end points: x0..x1 inclusive is exactly bar_px pixels.
     x1 = w - margin
-    x0 = x1 - bar_px
+    x0 = x1 - bar_px + 1
     y1 = h - margin
     y0 = y1 - thick
     draw.rectangle((x0 - outline, y0 - outline, x1 + outline, y1 + outline), fill=black)

@@ -233,3 +233,45 @@ def test_pictures_can_also_be_saved_without_scale_bar(tmp_path):
     assert diff.sum() > 50 and ys.min() > 200 and xs.min() > 200  # they differ only at the bar (bottom right)
     # The plain copy can be measured again too (it keeps pixel size and channel).
     assert read_picture(out / FOCUSED_DIR / PLAIN_DIR / "tubes_Picture.png")[1:3] == (["Picture"], 1.0)
+
+
+# ----------------------------------------------------------------------------- scale bar correctness
+
+
+@pytest.mark.parametrize("px_um, width", [(1.333415425561274, 2560), (3.342227804652868, 1280), (0.65, 2048),
+                                          (0.1083, 512)])
+def test_scale_bar_has_exactly_the_right_length(tmp_path, px_um, width):
+    from PIL import Image
+
+    from chip_focus_qc.scale_bar import nice_length_um
+
+    _save_png(np.zeros((width * 3 // 4, width), np.float32), tmp_path / "bar.png", px_um)
+    a = np.asarray(Image.open(tmp_path / "bar.png"))
+    runs = []
+    for row in a:
+        d = np.diff(np.concatenate([[0], (row == 255).astype(int), [0]]))
+        if (d == 1).any():
+            runs.append(int((np.flatnonzero(d == -1) - np.flatnonzero(d == 1)).max()))
+    length = nice_length_um(width * px_um)
+    assert max(runs) == round(length / px_um)  # within half a pixel of the true length
+    assert abs(max(runs) * px_um - length) <= px_um / 2
+
+
+def test_tiff_pixel_size_sources(tmp_path):
+    from chip_focus_qc.tiff_io import _pixel_size_um
+
+    def px(path):
+        with tifffile.TiffFile(path) as t:
+            return _pixel_size_um(t, t.pages[0])
+
+    img = np.zeros((32, 32), np.uint16)
+    tifffile.imwrite(tmp_path / "a.tif", img, resolution=(72, 72), resolutionunit="INCH")
+    assert px(tmp_path / "a.tif") is None  # image-editor 72 dpi is not a calibration
+    tifffile.imwrite(tmp_path / "b.tif", img, resolution=(300, 300), resolutionunit="CENTIMETER")
+    assert px(tmp_path / "b.tif") is None
+    tifffile.imwrite(tmp_path / "c.tif", img, resolution=(1e4 / 0.65, 1e4 / 0.65), resolutionunit="CENTIMETER")
+    assert px(tmp_path / "c.tif") == pytest.approx(0.65)
+    tifffile.imwrite(tmp_path / "d.tif", img, imagej=True, resolution=(1 / 1.333, 1 / 1.333), metadata={"unit": "micron"})
+    assert px(tmp_path / "d.tif") == pytest.approx(1.333)
+    tifffile.imwrite(tmp_path / "e.ome.tif", img, metadata={"PhysicalSizeX": 0.325, "PhysicalSizeXUnit": "µm"})
+    assert px(tmp_path / "e.ome.tif") == pytest.approx(0.325)
